@@ -1,10 +1,16 @@
 name: Radar recheck 1222
-on: workflow_dispatch
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/radar-recheck-1222.yml']
 permissions:
   contents: read
 jobs:
   acceptance:
-    if: github.ref == 'refs/heads/main' && github.run_number == 2 && github.run_attempt == 1
+    if: >-
+      github.ref == 'refs/heads/main' && github.event.before == 'dca5e5d8884bebdfe0614ec3085b297a63690525' &&
+      startsWith(github.event.head_commit.message, 'Run authorized manual radar verification dca5e5d') &&
+      github.run_number == 2 && github.run_attempt == 1
     environment: premarket-radar
     runs-on: ubuntu-latest
     strategy:
