@@ -1,0 +1,96 @@
+name: Radar acceptance once
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  acceptance:
+    if: github.ref == 'refs/heads/main' && github.run_number == 1 && github.run_attempt == 1
+    environment: premarket-radar
+    runs-on: ubuntu-latest
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install --only-binary=:all: exchange-calendars==4.13.4 pandas==3.0.6 PyYAML==6.0.5
+      - name: Check adapters and both markets without production receipts
+        env:
+          RADAR_MASSIVE_KEY: ${{ secrets.RADAR_MASSIVE_KEY }}
+          RADAR_BOT_TOKEN: ${{ secrets.RADAR_BOT_TOKEN }}
+          RADAR_CHAT_ID: ${{ secrets.RADAR_CHAT_ID }}
+          RADAR_FREE_CONFIRMED: ${{ vars.RADAR_FREE_CONFIRMED }}
+          RADAR_GEMINI_MODEL: ${{ vars.RADAR_GEMINI_MODEL }}
+          RADAR_GEMINI_KEY: ${{ vars.RADAR_FREE_CONFIRMED == 'true' && secrets.RADAR_GEMINI_KEY || '' }}
+        run: |
+          python -u - <<'PY'
+          import os, time, tempfile
+          from scripts.premarket_radar import Feed, scan, datetime, ZoneInfo, MARKET_TIMEZONE, render, telegram, summarize, Unavailable
+          from src.services.screening.radar import market_data as md
+          from urllib.error import HTTPError
+          start = time.time()
+          def api(*args):
+              try:
+                  return md.request(*args)
+              except HTTPError as err:
+                  print('Gemini HTTP', err.code)
+                  raise
+          assert os.getenv('RADAR_GEMINI_MODEL') == 'gemini-3.5-flash-lite'
+          ai = summarize([{'evidence':[{'title':'Test announcement of annual results'}]}], True, api)
+          print('Gemini', ai)
+          ok = ai['status'] == 'ok'
+          class Probe(Feed):
+              retries = 0
+              def get(self, url, headers=None):
+                  try:
+                      return super().get(url, headers)
+                  except Unavailable as err:
+                      if not url.startswith('https://www.tpex.org.tw/'):
+                          raise
+                      print('TPEx', 'directory' if 'openapi' in url else 'quotes', type(err.__context__).__name__)
+                      if self.retries >= 2:
+                          raise
+                      self.retries += 1
+                      time.sleep(3)
+                      return super().get(url, headers)
+          original = md.us_day
+          def diagnostic(feed, day):
+              bars = original(feed, day)
+              print('US daily', day, len(bars), len(names.keys() & bars.keys()), len(names))
+              return bars
+          history = md.history
+          def observe(feed, market, dates, universe, cache):
+              global names
+              names = universe
+              return history(feed, market, dates, universe, cache)
+          import scripts.premarket_radar as radar
+          radar.history = observe
+          md.us_day = diagnostic
+          for market in ('tw','us'):
+              t = time.time()
+              feed = Probe(start + 870)
+              try:
+                  with tempfile.TemporaryDirectory() as d:
+                      report = scan(market, datetime.now(ZoneInfo(MARKET_TIMEZONE[market])), feed, d, ai=False)
+                  if not report:
+                      raise Unavailable('closed')
+                  print(market, report['coverage'], len(report['candidates']), len(report['watch']))
+                  body = render(report)
+              except Exception as err:
+                  ok = False
+                  reason = str(err) if isinstance(err, Unavailable) else type(err).__name__
+                  print(market, 'blocked', reason)
+                  body = market.upper() + ' 資料未通過檢查，不提供選股結果。' + reason
+              print(market, feed.calls, round(time.time()-t,1))
+              try:
+                  telegram('【手動測試｜非正式盤前報告】Gemini 獨立測試 ' + ai['status'] + '\n' + body)
+                  print(market, 'Telegram accepted')
+              except Exception:
+                  ok = False
+                  print(market, 'Telegram failed')
+          if not ok:
+              raise SystemExit(1)
+          PY
