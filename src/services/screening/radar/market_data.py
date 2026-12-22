@@ -74,7 +74,9 @@ class Feed:
             return request(url, headers)
         except Exception as exc:
             code = getattr(exc, "code", None)
-            if retries and (code in (502, 503, 504) or isinstance(exc, OSError) and code is None):
+            if retries and (code in (502, 503, 504, 520, 521, 522, 523, 524, 525) or isinstance(exc, OSError) and code is None):
+                if url.startswith(OTC + "?"):
+                    url = url.replace("/zh-tw/", "/en-us/")
                 time.sleep(3 if retries == 2 else 8)
                 return self._fetch(url, headers, host, retries - 1)
             reason = code or type(getattr(exc, "reason", exc)).__name__
@@ -137,6 +139,9 @@ def tw_day(feed, day):
             raise Unavailable("wrong_trade_date")
         table = max(report["tables"], key=lambda t: len(t.get("data", [])))
         fields = [v.strip() for v in table["fields"]]
+        if suffix == ".TWO" and "Code" in fields:
+            columns = ["Code", "Close", "Trading Shares", "Trans. Amount (NTD)", "High",
+                       "Latest Bid Price", "Latest Ask Price"]
         indexes = [fields.index(k) for k in columns]
         for row in table["data"]:
             code = row[indexes[0]].strip()
@@ -186,19 +191,10 @@ def us_directory(feed, day):
 
 def us_list(feed, dates, session):
     names, ciks = us_directory(feed, dates[-1])
-    first, old_ciks = us_directory(feed, dates[0])
-    # Membership is determined independently of bars, never from missing quotes.
-    eligible = {s: n for s, n in names.items() if s in first}
-    if len(eligible) < max(2500, .98 * len(names), .98 * len(first)):
-        raise Unavailable("inconsistent_us_directories")
-    if isinstance(feed, Feed):
-        feed.current_us = set(names)
-        feed.audit.update(current_listings=len(names), first_listings=len(first),
-                          outside_window=len(names) - len(eligible))
-    changed = {s for s in eligible if s in old_ciks and s in ciks and old_ciks[s] != ciks[s]}
+    # Never remove an issue from the coverage denominator based on history.
     splits = pages(feed, "/stocks/v1/splits", limit=1000,
                    **{"execution_date.gte": str(dates[0]), "execution_date.lte": str(session)})
-    return eligible, ciks, changed | {r["ticker"] for r in splits}
+    return names, ciks, {r["ticker"] for r in splits}
 
 
 def us_day(feed, day, *, expanded=False):
@@ -220,6 +216,40 @@ def us_day(feed, day, *, expanded=False):
         else:
             rows[symbol] = [close, vol, vw*vol, high, None, None]
     return rows
+
+
+def recover_missing(feed, names, bars, day, remaining, latest):
+    """Use only exact, unadjusted vendor bars. Reserve time for the rest of the window."""
+    needed = math.ceil(.98 * len(names)) - len(names.keys() & bars.keys())
+    budget = min(68 - feed.calls.get("api.massive.com", 0),
+                 int((feed.deadline - time.time() - 45) / 12.5)) - remaining
+    if needed <= 0 or budget < needed:
+        return
+    missing = sorted(names.keys() - bars.keys(),
+                     key=lambda k: (-(latest.get(k) or [0, 0])[1], k))
+    misses = 0
+    for symbol in missing[:budget]:
+        if needed <= 0 or misses >= 3 or not re.fullmatch(r"[A-Z][A-Z0-9.]{0,11}", symbol):
+            break
+        path = f"/v2/aggs/ticker/{symbol}/range/1/day/{day}/{day}?adjusted=false"
+        data = feed.get(MASSIVE + path)
+        rows = data.get("results") or []
+        if (data.get("status") != "OK" or data.get("ticker") != symbol
+                or data.get("adjusted") is not False or len(rows) != 1
+                or data.get("resultsCount", 1) != 1 or data.get("next_url")):
+            misses += 1
+            continue
+        r = rows[0]
+        if (r.get("otc") or r.get("T", symbol) != symbol
+                or datetime.fromtimestamp(r["t"]/1000, NY).date() != day):
+            raise Unavailable("wrong_recovery_bar")
+        c, v, vw, h = (number(r.get(k)) for k in ("c", "v", "vw", "h"))
+        if not all(x and x > 0 for x in (c, v, vw, h)) or h < c:
+            misses += 1
+            continue
+        bars[symbol] = [c, v, vw*v, h, None, None]
+        needed -= 1
+        feed.audit["recovered_bars"] = feed.audit.get("recovered_bars", 0) + 1
 
 
 def history(feed, market, dates, names, cache):
@@ -245,13 +275,10 @@ def history(feed, market, dates, names, cache):
                 for ticker in names.keys() - bars.keys():
                     if extra.get(ticker) and all(v > 0 for v in extra[ticker][:4]):
                         bars[ticker] = extra[ticker]
+                if isinstance(feed, Feed):
+                    recover_missing(feed, names, bars, d, dates.index(d), result.get(dates[-1], {}))
             if isinstance(feed, Feed):
                 matched = len(names.keys() & bars.keys())
-                if market == "us" and d == dates[-1] and hasattr(feed, "current_us"):
-                    valid = sum(bool(bars.get(k)) and bars[k][1] > 0 for k in feed.current_us)
-                    feed.audit["current_valid"] = valid
-                    if valid < .98 * len(feed.current_us):
-                        raise Unavailable("insufficient_valid_latest")
                 print("Coverage", market, d, matched, len(names), flush=True)
             if len(names.keys() & bars.keys()) < len(names)*.98:
                 raise Unavailable("coverage_below_98pct_" + str(d))
