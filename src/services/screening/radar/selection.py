@@ -1,0 +1,128 @@
+"""Only complete matched sessions enter the common screening filters."""
+from collections import Counter
+from datetime import timedelta
+from math import isfinite
+from statistics import fmean
+
+import pandas as pd
+
+from src.core.trading_calendar import get_session_open_close, get_trading_dates
+from ..filter import apply_hard_filters
+from ..models import HardFilterConfig
+
+
+class Unavailable(RuntimeError):
+    """Safe reason code, with no request URLs or credentials."""
+
+
+def calendar(market, day):
+    sessions = get_trading_dates(market, day - timedelta(days=65), day)
+    if sessions is None or len(sessions) < 21:
+        raise Unavailable("calendar_unavailable")
+    if sessions[-1].date() != day:
+        return None
+    opening, closing = get_session_open_close(market, day)
+    if not opening or not closing or len(sessions) < 22:
+        raise Unavailable("calendar_incomplete")
+    dates = [s.date() for s in sessions[-22:-1]]
+    return opening, closing, dates
+
+
+def preliminary(market, universe, history, dates, limits, blocked):
+    if len(dates) != 21 or sorted(set(dates)) != dates or set(history) != set(dates):
+        raise Unavailable("invalid_session_window")
+    audit = Counter(universe=len(universe))
+    for day in dates:
+        if not universe or len(universe.keys() & history[day].keys()) < .98 * len(universe):
+            raise Unavailable("coverage_below_98pct_" + str(day))
+    audit["matched"] = len(universe.keys() & history[dates[-1]].keys())
+    current = history[dates[-1]]
+    audit["valid_latest"] = sum(bool(current.get(s)) and current[s][1] > 0 for s in universe)
+    if audit["valid_latest"] < .98 * len(universe):
+        raise Unavailable("insufficient_valid_latest")
+    rows = []
+    for symbol in sorted(universe):
+        if symbol in blocked:
+            audit["corporate_action"] += 1
+            continue
+        bars = [history[d].get(symbol) for d in dates]
+        if not all(bars) or any(not all(isfinite(x) and x > 0 for x in b[:4])
+                                or b[3] < b[0] for b in bars):
+            audit["invalid_history"] += 1
+            continue
+        closes = [b[0] for b in bars]
+        price, vol, amount, high, bid, ask = bars[-1]
+        avg_vol = fmean(b[1] for b in bars[:-1])
+        avg_amount = fmean(b[2] for b in bars[:-1])
+        if min(vol / limits["volume"], avg_vol / limits["avg_volume"],
+               avg_amount / limits["avg_amount"]) < 1:
+            audit["thin"] += 1
+            continue
+        # Conservative extra guard for discontinuities, including unverified splits.
+        jump = max(abs(b / a - 1) for a, b in zip(closes, closes[1:]))
+        if jump > (.115 if market == "tw" else .45):
+            audit["discontinuity"] += 1
+            continue
+        spread = None
+        if bid is not None and ask is not None:
+            if not (0 < bid <= ask and isfinite(ask)):
+                audit["bad_quote"] += 1
+                continue
+            spread = 200 * (ask - bid) / (ask + bid)
+            if spread > limits["spread_pct"]:
+                audit["wide"] += 1
+                continue
+        ma5, ma10, ma20 = (fmean(closes[-n:]) for n in (5, 10, 20))
+        trend = 30*(price > ma20) + 25*(ma5 > ma10) + 25*(ma10 > ma20) + 20*(price > closes[-6])
+        rvol = vol / avg_vol
+        if not isfinite(rvol) or (rvol >= 8 and high / price >= 1.08):
+            audit["suspect"] += 1
+            continue
+        liquidity = min(100, 50 * avg_amount / limits["avg_amount"])
+        rows.append(dict(symbol=symbol, price=price, amount=amount, volume=vol,
+                         avg_volume=avg_vol, avg_amount=avg_amount, volume_ratio_20d=rvol,
+                         trend=trend, ma5=ma5, ma10=ma10, ma20=ma20,
+                         spread_pct=spread, spread_basis="previous_close" if spread is not None else None,
+                         risk_flags=["extreme_volume"] if rvol >= 8 else [],
+                         base=.30*trend + .15*min(100, 25*rvol) + .15*liquidity))
+    if not rows:
+        return [], dict(audit)
+    cfg = HardFilterConfig(exclude_st=False, amount_min=limits["amount"],
+                           price_min=limits["price"], volume_ratio_20d_min=2)
+    passed = apply_hard_filters(pd.DataFrame(rows), cfg)
+    audit["passed"] = len(passed)
+    best = sorted((rows[i] for i in passed.index),
+                  key=lambda x: (x["spread_pct"] is None, -x["base"], x["symbol"]))
+    return best[:30], dict(audit)
+
+
+def rank(rows, events, mentions, now):
+    ranked = []
+    for row in rows:
+        symbol = row["symbol"]
+        evidence = events.get(symbol, [])
+        catalyst = max((100 if (now - e["time"]) <= timedelta(hours=24) else 50
+                        for e in evidence), default=0)
+        count = mentions.get(symbol)
+        ratio = row["volume_ratio_20d"]
+        if ratio >= 15 and not catalyst:
+            continue
+        flags = row["risk_flags"].copy()
+        if not evidence:
+            flags.append("no_verified_catalyst")
+        if (count or 0) >= 100 and ratio >= 8:
+            flags.append("social_spike")
+        if row["spread_pct"] is None:
+            flags.append("spread_unverified")
+        score = row["base"] + .35*catalyst + .05*min(100, count or 0)
+        if not mentions:
+            score /= .95
+        if ratio >= 8:
+            score -= 10
+        ranked.append(dict(row, risk_flags=flags, score=round(max(0, score), 2),
+                           social_mentions=count, evidence=evidence, catalyst_score=catalyst,
+                           missing_fields=[k for k, v in (("social", count), ("spread", row["spread_pct"]),
+                                                          ("event", evidence or None)) if v is None]))
+    ranked.sort(key=lambda x: (x["spread_pct"] is None, -x["score"], x["symbol"]))
+    return ([r for r in ranked[:10] if r["spread_pct"] is not None],
+            [r for r in ranked[:10] if r["spread_pct"] is None])

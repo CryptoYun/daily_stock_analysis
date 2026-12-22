@@ -1,0 +1,218 @@
+"""Offline acceptance and regression tests, without external credentials."""
+import json
+import os
+import tempfile
+import time
+import unittest
+from datetime import date, datetime, timedelta
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from zoneinfo import ZoneInfo
+
+import yaml
+
+from scripts.premarket_radar import CONFIG, check_time, scan
+from src.services.screening.radar.events import collect
+from src.services.screening.radar.market_data import Feed, history, pages, tw_day, us_day
+from src.services.screening.radar.report import summarize, telegram, render
+from src.services.screening.radar.selection import Unavailable, calendar, preliminary, rank
+
+NY = ZoneInfo("America/New_York")
+NOW = datetime(2026, 12, 22, 9, tzinfo=NY)
+DATES = calendar("us", NOW.date())[2]
+CFG = yaml.safe_load(CONFIG.read_text(encoding="utf8"))
+
+
+def fixtures(count=1):
+    names = {f"A{i}": "Example" for i in range(count)}
+    bars = {d: {s: [100, 1_000_000, 100_000_000, 101, 99.9, 100.1] for s in names} for d in DATES}
+    for row in bars[DATES[-1]].values():
+        row[1:3] = [2_000_000, 200_000_000]
+    return names, bars
+
+
+def choose(names, bars, blocked=()):
+    return preliminary("us", names, bars, DATES, CFG["us"], set(blocked))[0]
+
+
+class RadarTests(unittest.TestCase):
+    def test_threshold_excluding_comparison_day(self):
+        names, bars = fixtures()
+        for v, result in [(1_999_999, 0), (2_000_000, 1), (2_010_000, 1)]:
+            bars[DATES[-1]]["A0"][1] = v
+            rows = choose(names, bars)
+            self.assertEqual(len(rows), result)
+            if rows:
+                self.assertEqual(rows[0]["volume_ratio_20d"], v/1_000_000)
+
+    def test_missing_and_invalid(self):
+        for invalid in [0, -1, float("nan"), float("inf")]:
+            n, b = fixtures()
+            b[DATES[4]]["A0"][1] = invalid
+            self.assertEqual(choose(n, b), [])
+        n, b = fixtures(100)
+        del b[DATES[1]]["A0"]
+        self.assertNotIn("A0", [r["symbol"] for r in choose(n, b)])
+        del b[DATES[1]]
+        with self.assertRaises(Unavailable):
+            choose(n, b)
+
+    def test_coverage_guard(self):
+        n, b = fixtures()
+        b[DATES[-1]] = {}
+        with self.assertRaises(Unavailable):
+            choose(n, b)
+
+    def test_spread_split_and_liquidity(self):
+        n, b = fixtures()
+        bar = b[DATES[-1]]["A0"]
+        self.assertFalse(choose(n, b, ["A0"]))
+        for bid, ask in [(102, 99), (0, 1), (99, 101)]:
+            bar[-2:] = [bid, ask]
+            self.assertFalse(choose(n, b))
+        bar[-2:] = [None, None]
+        picks, watch = rank(choose(n, b), {}, {}, NOW)
+        self.assertEqual((len(picks), len(watch)), (0, 1))
+        self.assertIsNone(watch[0]["social_mentions"])
+        bar[2] = 100
+        self.assertFalse(choose(n, b))
+
+    def test_limits_and_extremes(self):
+        for k in (1, 3, 50):
+            rows = choose(*fixtures(k))
+            self.assertEqual(len(rows), min(30, k))
+            self.assertEqual(len(rank(rows, {}, {}, NOW)[0]), min(k, 10))
+        names, bars = fixtures()
+        bars[DATES[-1]]["A0"][1] = 15_000_000
+        self.assertFalse(rank(choose(names, bars), {}, {}, NOW)[0])
+
+    def test_calendar_dst_holidays_and_deadlines(self):
+        self.assertIsNone(calendar("us", date(2026, 12, 25)))
+        self.assertIsNone(calendar("tw", date(2026, 12, 20)))
+        op, cl, _ = calendar("us", date(2026, 12, 24))
+        self.assertEqual((op.hour, op.minute, cl.hour), (9, 30, 13))
+        self.assertEqual(op.utcoffset(), timedelta(hours=-5))
+        self.assertEqual(calendar("us", date(2026, 7, 6))[0].utcoffset(), timedelta(hours=-4))
+        check_time(op, op - timedelta(minutes=30))
+        for delta in (31, 10, 0, -5):
+            with self.assertRaises(Unavailable):
+                check_time(op, op - timedelta(minutes=delta))
+
+    def test_us_aggregate_timestamp_and_duplicates(self):
+        row = dict(T="ABC", t=int(NOW.timestamp()*1000), c=10, h=11, vw=9, v=30)
+        feed = Mock()
+        feed.get.return_value = dict(status="OK", adjusted=False, results=[row])
+        self.assertEqual(us_day(feed, NOW.date())["ABC"][2], 270)
+        feed.get.return_value["results"].append(row)
+        self.assertIsNone(us_day(feed, NOW.date())["ABC"])
+        with self.assertRaises(Unavailable):
+            us_day(feed, DATES[-1])
+        with self.assertRaises(Unavailable):
+            tw_day(Mock(get=lambda url: {"date": "20260101"}), DATES[-1])
+
+    def test_pagination_never_sends_key_to_other_host(self):
+        feed = Mock()
+        feed.get.return_value = dict(status="OK", results=[], next_url="https://invalid.example/")
+        with self.assertRaises(Unavailable):
+            list(pages(feed, "/test"))
+        self.assertEqual(feed.get.call_count, 1)
+        with self.assertRaises(Unavailable):
+            Feed(0).get("https://example.invalid")
+
+    def test_cache(self):
+        names, bars = fixtures()
+        with tempfile.TemporaryDirectory() as path, patch(
+                "src.services.screening.radar.market_data.us_day", side_effect=lambda _, d: bars[d]) as loader:
+            history(None, "us", DATES, names, path)
+            self.assertEqual(loader.call_count, 21)
+            history(None, "us", DATES, names, path)
+            self.assertEqual(loader.call_count, 22)
+
+    def test_event_freshness_and_social(self):
+        f = Mock(deadline=time.time() + 90)
+        f.get.side_effect = [{"filings": {"recent": {
+            "form": ["8-K"]*3,
+            "acceptanceDateTime": [(NOW + timedelta(hours=h)).isoformat() for h in [1, -2, -80]],
+            "primaryDocDescription": ["Update"]*3, "accessionNumber": ["0000000001-26-000001"]*3}}},
+            {"results": [{"ticker": "A0", "mentions": 51}]}]
+        events, counts, _ = collect(f, "us", [{"symbol": "A0"}], {"A0": "0000000001"}, NOW, "a@example.org")
+        self.assertEqual(len(events["A0"]), 1)
+        self.assertEqual(counts["A0"], 51)
+
+    @patch.dict(os.environ, {"RADAR_FREE_CONFIRMED": "true", "RADAR_GEMINI_KEY": "dummy",
+                             "RADAR_GEMINI_MODEL": "gemini-2.5-flash"}, clear=True)
+    def test_free_guard_and_quota(self):
+        send = Mock(side_effect=HTTPError("mock", 429, "", {}, None))
+        data = [{"evidence": [{"title": "Fact only"}]}]
+        self.assertEqual(summarize([], True, send)["calls"], 0)
+        self.assertEqual(summarize(data, False, send)["calls"], 0)
+        self.assertEqual(summarize(data, True, send)["status"], "quota_stopped")
+        os.environ["RADAR_FREE_CONFIRMED"] = "false"
+        self.assertEqual(summarize(data, True, send)["calls"], 0)
+        self.assertEqual(send.call_count, 1)
+
+    @patch.dict(os.environ, {"RADAR_FREE_CONFIRMED": "true", "RADAR_GEMINI_KEY": "dummy",
+                             "RADAR_GEMINI_MODEL": "gemini-2.5-flash"}, clear=True)
+    def test_ai_cannot_change_numbers(self):
+        rows = [{"evidence": [{"title": "Fact only"}], "price": 5}]
+        for title, status in [("Fake news", "invalid_response"), ("Fact only", "ok")]:
+            payload = json.dumps([dict(i=0, extract=title, risk="timing")])
+            send = Mock(return_value={"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": payload}]}}]})
+            self.assertEqual(summarize(rows, True, send)["status"], status)
+            self.assertEqual(rows[0]["price"], 5)
+
+    @patch.dict(os.environ, {"RADAR_BOT_TOKEN": "123:fake", "RADAR_CHAT_ID": "123"}, clear=True)
+    def test_telegram(self):
+        send = Mock(return_value={"ok": True})
+        telegram(("a"*200 + "\n")*30, send)
+        self.assertEqual(send.call_count, 2)
+        with self.assertRaises(Unavailable):
+            telegram("test", Mock(return_value={"ok": False}))
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_us_watch_only_end_to_end(self):
+        names, bars = fixtures(12)
+        for row in bars[DATES[-1]].values():
+            row[-2:] = [None, None]
+        feed = Mock(deadline=time.time()+90, calls={})
+        feed.get.return_value = {"results": []}
+        with patch("scripts.premarket_radar.us_list", return_value=(names, {}, set())), patch(
+                "scripts.premarket_radar.history", return_value=bars):
+            result = scan("us", NOW, feed, "unused")
+        self.assertFalse(result["candidates"])
+        self.assertEqual(len(result["watch"]), 10)
+        self.assertIn("N/A", render(result))
+        self.assertEqual(result["ai"]["calls"], 0)
+
+    def test_paginated_us_list(self):
+        from src.services.screening.radar.market_data import us_list
+        stocks = [dict(ticker=f"A{i}", name="Common", primary_exchange=("XNYS", "XNAS", "XASE")[i % 3],
+                       type="CS", cik="1234") for i in range(2500)]
+        stocks.append(dict(ticker="ETF", name="Fund", primary_exchange="XNYS", type="ETF"))
+        feed = Mock()
+        feed.get.side_effect = [
+            dict(results=stocks[:1000], next_url="https://api.massive.com/v3/reference/tickers?cursor=1"),
+            dict(results=stocks[1000:2000], next_url="https://api.massive.com/v3/reference/tickers?cursor=2"),
+            dict(results=stocks[2000:]), dict(results=[dict(ticker="A1")])]
+        names, ciks, blocked = us_list(feed, DATES, NOW.date())
+        self.assertEqual((len(names), ciks["A1"], blocked), (2500, "0000001234", {"A1"}))
+        self.assertNotIn("ETF", names)
+
+    def test_incomplete_latest_blocks(self):
+        n, b = fixtures(100)
+        for i in range(3):
+            b[DATES[-1]][f"A{i}"] = None
+        with self.assertRaises(Unavailable):
+            choose(n, b)
+
+    def test_no_schedule(self):
+        wf = CONFIG.parents[1] / ".github/workflows/01-premarket-radar.yml"
+        text = wf.read_text(encoding="utf8")
+        spec = yaml.load(text, Loader=yaml.BaseLoader)
+        self.assertIn("workflow_dispatch", spec["on"])
+        self.assertEqual(spec["on"]["workflow_dispatch"]["inputs"]["deliver"]["default"], "false")
+        self.assertEqual(spec["permissions"], {"contents": "read"})
+        live = yaml.load(text.replace("  # schedule:", "  schedule:").replace("  #   - cron:", "    - cron:")
+                         .replace("  #     timezone:", "      timezone:"), Loader=yaml.BaseLoader)
+        self.assertEqual([s["timezone"] for s in live["on"]["schedule"]], ["Asia/Taipei", "America/New_York"])
+        self.assertNotIn("STOCK_LIST", text)
