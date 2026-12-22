@@ -305,6 +305,61 @@ class RadarTests(unittest.TestCase):
         with self.assertRaisesRegex(Unavailable, "stale_directory"):
             tw_list(feed, DATES, NOW.date())
 
+    def test_gap_partition_and_denominator(self):
+        from src.services.screening.radar.backup import check_gaps
+        from src.services.screening.radar.report import gap_text
+        feed = Feed(time.time()+200)
+        d = DATES[-1]
+        names = {f"{i}.TW": "company" for i in range(1000, 1006)}
+        feed.get = Mock(side_effect=[
+            [{"Code": "1000", "TradingHaltDate": "1151221"}], [],
+            [{"日期": "1151221", "證券代號": "1003", "收盤價": "9", "成交股數": "20",
+              "成交金額": "180", "最高價": "10"}]])
+        bars = {"1001.TW": None, "1002.TW": None, "1004.TW": [10, 3, 30, 11, 9, 10]}
+        feed.mark(d, "1001.TW", [None, 0, 0, None], False)
+        feed.mark(d, "1002.TW", [None, 4, 36, None], False)
+        check_gaps(feed, "tw", d, names, bars, {}, 20)
+        self.assertEqual(len(names), 6)
+        self.assertEqual(bars["1003.TW"], [9, 20, 180, 10, None, None])
+        self.assertEqual(feed.gaps[str(d)], dict(halt_record=["1000.TW"], no_trade=["1001.TW"],
+                         missing_price=["1002.TW"], recovered=["1003.TW"], missing=["1005.TW"]))
+        self.assertIn("有量缺價 1", gap_text(feed.audit))
+
+    def test_stale_quotes_are_not_prices(self):
+        from src.services.screening.radar.backup import tw_quotes
+        f = Mock()
+        f.get.return_value = [{"Date": "1151218", "SecuritiesCompanyCode": "1234"}]
+        with self.assertRaises(ValueError):
+            tw_quotes(f, ".TWO", DATES[-1])
+
+    def test_halt_date_not_missing_bar(self):
+        from src.services.screening.radar.backup import halt_records, halt_rss
+        raw = """<rss xmlns:n="urn:example"><channel><title>NASDAQTrader.com</title>
+        <item><n:IssueSymbol>ABC</n:IssueSymbol><n:HaltTime>10:30</n:HaltTime>
+        <n:HaltDate>12/18/2026</n:HaltDate></item></channel></rss>"""
+        f = Mock()
+        f.get.return_value = halt_rss(raw)
+        self.assertEqual(halt_records(f, "us", DATES[-2]), {"ABC"})
+        self.assertFalse(halt_records(f, "us", DATES[-1]))
+        with self.assertRaises(ValueError):
+            halt_rss("<!DOCTYPE bad>" + raw)
+
+    def test_us_crosscheck(self):
+        from src.services.screening.radar.backup import us_quote
+        f = Feed(time.time()+200)
+        f.venues["ABC"] = "XNAS"
+        a = dict(rc=0, data=dict(code="ABC", market=105,
+                 klines=["2026-12-21,11,10,12,9,123,1230"]))
+        q = dict(open=[11], high=[12], low=[9], close=[10], volume=[123])
+        chart = dict(chart=dict(result=[dict(meta=dict(symbol="ABC", currency="USD", exchangeName="NMS",
+                     instrumentType="EQUITY", exchangeTimezoneName="America/New_York"),
+                     timestamp=[int((NOW-timedelta(days=1)).timestamp())], indicators=dict(quote=[q]))]))
+        f.get = Mock(side_effect=[a, chart, a, chart])
+        self.assertEqual(us_quote(f, "ABC", DATES[-1]), [10, 123, 1230, 12, None, None])
+        q["volume"] = [124]
+        with self.assertRaises(ValueError):
+            us_quote(f, "ABC", DATES[-1])
+
     def test_no_schedule(self):
         wf = CONFIG.parents[1] / ".github/workflows/01-premarket-radar.yml"
         text = wf.read_text(encoding="utf8")

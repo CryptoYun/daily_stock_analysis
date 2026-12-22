@@ -49,6 +49,7 @@ def scan(market, now, feed, cache, ai=False):
     return dict(schema_version="1.0", market=market.upper(), session_date=str(now.date()),
                 data_as_of=str(dates[-1]), cutoff=now.isoformat(), session_open=opening,
                 session_close=closing, history_sessions=dates, status="partial" if issues else "ok",
+                gap_details=feed.gaps if isinstance(feed, Feed) else {},
                 coverage=audit, candidates=picks, watch=watch, issues=issues, ai=result,
                 source_calls=feed.calls, currency="TWD" if market == "tw" else "USD",
                 amount_basis="交易所" if market == "tw" else "VWAP×股數估算",
@@ -88,7 +89,11 @@ def main():
         print("Already sent")
         return
     directory.mkdir(parents=True, exist_ok=True)
-    report = scan(market, now, feed, ".radar/bars", ai=args.send)
+    try:
+        report = scan(market, now, feed, ".radar/bars", ai=args.send)
+    except Unavailable:
+        print("Coverage audit", feed.audit, feed.calls)
+        raise
     message = render(report)
     (directory / "report.json").write_text(
         json.dumps(report, ensure_ascii=False, allow_nan=False, default=lambda d: d.isoformat(), indent=2),
