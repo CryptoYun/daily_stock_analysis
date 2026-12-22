@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
+from .backup import HALTS, TW_CSV, check_gaps, halt_rss, valid as valid_bar
 from .selection import Unavailable
 
 TW = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
@@ -41,8 +42,10 @@ def request(url, headers=None, payload=None):
     with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=25 if tw else 12) as res:
         stream = gzip.GzipFile(fileobj=res) if res.headers.get("Content-Encoding") == "gzip" else res
         raw = stream.read(32 << 20).decode("utf-8-sig")
-        if url in MOPS_LISTS.values():
+        if url == TW_CSV or url in MOPS_LISTS.values():
             return list(csv.DictReader(io.StringIO(raw)))
+        if url.startswith(HALTS):
+            return halt_rss(raw)
         return json.loads(raw)
 
 
@@ -52,6 +55,18 @@ class Feed:
         self.ready = {}
         self.calls = {}
         self.audit = {}
+        self.venues, self.gaps, self.zero, self.unpriced, self.conflicts = {}, {}, {}, {}, {}
+        self.backup_count = 0
+        self.partial_values = {}
+
+    def mark(self, day, symbol, bar, duplicate):
+        if duplicate:
+            self.conflicts.setdefault(day, set()).add(symbol)
+        elif bar[1] == 0 and bar[2] == 0:
+            self.zero.setdefault(day, set()).add(symbol)
+        elif bar[1] and bar[1] > 0 and (not bar[0] or not bar[3]):
+            self.unpriced.setdefault(day, set()).add(symbol)
+            self.partial_values[day, symbol] = bar[1:3]
 
     def get(self, url, headers=None):
         host = urlsplit(url).hostname
@@ -60,7 +75,10 @@ class Feed:
             if not key:
                 raise Unavailable("missing_massive_key")
             headers = {"Authorization": "Bearer " + key}
-        return self._fetch(url, headers, host, 2 if host in {"www.tpex.org.tw", "www.twse.com.tw"} else 0)
+        if host in {"push2his.eastmoney.com", "query1.finance.yahoo.com", "www.nasdaqtrader.com"}:
+            headers = {"User-Agent": "PremarketRadar/1.0"}
+        retries = 2 if host in {"www.tpex.org.tw", "www.twse.com.tw"} and "/openapi/" not in url else 0
+        return self._fetch(url, headers, host, retries)
 
     def _fetch(self, url, headers, host, retries):
         delay = max(0, self.ready.get(host, 0) - time.monotonic())
@@ -132,7 +150,13 @@ def tw_day(feed, day):
         (f"{OTC}?date={day:%Y/%m/%d}&type=EW&response=json", ".TWO",
          ["代號", "收盤", "成交股數", "成交金額(元)", "最高", "最後買價", "最後賣價"]),
     ]:
-        report = feed.get(url)
+        try:
+            report = feed.get(url)
+        except Unavailable:
+            if not isinstance(feed, Feed) or day != getattr(feed, "latest_day", None):
+                raise
+            feed.audit.setdefault("board_outage", []).append(suffix)
+            continue
         if str(report.get("date")) != day.strftime("%Y%m%d"):
             raise Unavailable("wrong_trade_date")
         table = max(report["tables"], key=lambda t: len(t.get("data", [])))
@@ -147,6 +171,8 @@ def tw_day(feed, day):
                 continue
             symbol = code + suffix
             bar = [number(row[i]) for i in indexes[1:]]
+            if isinstance(feed, Feed):
+                feed.mark(day, symbol, bar, symbol in output)
             output[symbol] = None if symbol in output or None in bar[:4] else bar
     return output
 
@@ -178,6 +204,8 @@ def us_directory(feed, day):
         if re.fullmatch(r"[A-Z][A-Z0-9.]{0,11}", symbol):
             if symbol in names:
                 raise Unavailable("duplicate_us_listing")
+            if isinstance(feed, Feed):
+                feed.venues[symbol] = r["primary_exchange"]
             names[symbol] = r["name"]
             exchanges.add(r["primary_exchange"])
             if r.get("cik"):
@@ -209,6 +237,8 @@ def us_day(feed, day, *, expanded=False):
             continue
         symbol = r["T"]
         close, vol, vw, high = [number(r.get(k)) for k in ("c", "v", "vw", "h")]
+        if isinstance(feed, Feed) and not expanded:
+            feed.mark(day, symbol, [close, vol, 0 if vol == 0 else None, high], symbol in rows)
         if symbol in rows or not all((close, vol, vw, high)):
             rows[symbol] = None
         else:
@@ -251,6 +281,8 @@ def recover_missing(feed, names, bars, day, remaining, latest):
 
 
 def history(feed, market, dates, names, cache):
+    if isinstance(feed, Feed):
+        feed.latest_day = dates[-1]
     folder = Path(cache) / market
     folder.mkdir(parents=True, exist_ok=True)
     result = {}
@@ -276,14 +308,19 @@ def history(feed, market, dates, names, cache):
                 if isinstance(feed, Feed):
                     recover_missing(feed, names, bars, d, dates.index(d), result.get(dates[-1], {}))
             if isinstance(feed, Feed):
+                if d == dates[-1] or len(names.keys() & bars.keys()) < len(names)*.98:
+                    check_gaps(feed, market, d, names, bars, result.get(dates[-1], {}), dates.index(d))
                 matched = len(names.keys() & bars.keys())
                 feed.audit.update(last_checked=str(d), matched_on_check=matched, directory_size=len(names))
                 if d == dates[-1]:
-                    valid = sum(bool(bars.get(k)) and bars[k][1] > 0 for k in names)
+                    valid = sum(valid_bar(bars.get(k)) for k in names)
                     feed.audit["latest_valid"] = valid
                 print("Coverage", market, d, matched, len(names), flush=True)
             if len(names.keys() & bars.keys()) < len(names)*.98:
                 raise Unavailable("coverage_below_98pct_" + str(d))
+            if isinstance(feed, Feed) and feed.gaps.get(str(d), {}).get("recovered"):
+                result[d] = bars
+                continue
             tmp = path.with_suffix(".tmp")
             with gzip.open(tmp, "wt", encoding="utf8") as stream:
                 json.dump(dict(day=str(d), market=market, bars=bars), stream, allow_nan=False)

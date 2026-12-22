@@ -37,7 +37,8 @@ def preliminary(market, universe, history, dates, limits, blocked):
             raise Unavailable("coverage_below_98pct_" + str(day))
     audit["matched"] = len(universe.keys() & history[dates[-1]].keys())
     current = history[dates[-1]]
-    audit["valid_latest"] = sum(bool(current.get(s)) and current[s][1] > 0 for s in universe)
+    audit["valid_latest"] = sum(bool(current.get(s)) and all(isfinite(v) and v > 0 for v in current[s][:4])
+                                and current[s][3] >= current[s][0] for s in universe)
     if audit["valid_latest"] < .98 * len(universe):
         raise Unavailable("insufficient_valid_latest")
     rows = []

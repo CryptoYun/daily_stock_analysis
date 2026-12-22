@@ -1,0 +1,89 @@
+name: Radar free source check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/radar-recheck-1222.yml']
+permissions:
+  contents: read
+jobs:
+  acceptance:
+    if: >-
+      github.ref == 'refs/heads/main' && github.event.before == '234ef95d344527f539e3e9509be51e12bf0c2a70' &&
+      startsWith(github.event.head_commit.message, 'Run authorized free-source radar check 234ef95') &&
+      github.run_attempt == 1
+    environment: premarket-radar
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        market: [tw, us]
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install --only-binary=:all: exchange-calendars==4.13.4 pandas==3.0.6 PyYAML==6.0.5
+      - name: Check adapters and both markets without production receipts
+        env:
+          MARKET: ${{ matrix.market }}
+          RADAR_MASSIVE_KEY: ${{ matrix.market == 'us' && secrets.RADAR_MASSIVE_KEY || '' }}
+          RADAR_BOT_TOKEN: ${{ secrets.RADAR_BOT_TOKEN }}
+          RADAR_CHAT_ID: ${{ secrets.RADAR_CHAT_ID }}
+          RADAR_FREE_CONFIRMED: ${{ vars.RADAR_FREE_CONFIRMED }}
+          RADAR_GEMINI_MODEL: ${{ vars.RADAR_GEMINI_MODEL }}
+          RADAR_GEMINI_KEY: ${{ matrix.market == 'tw' && vars.RADAR_FREE_CONFIRMED == 'true' && secrets.RADAR_GEMINI_KEY || '' }}
+        run: |
+          python -u - <<'PY'
+          import os, time, tempfile
+          from scripts.premarket_radar import Feed, scan, datetime, ZoneInfo, MARKET_TIMEZONE
+          from scripts.premarket_radar import render, telegram, summarize, Unavailable
+          from src.services.screening.radar.report import gap_text
+          end = time.time() + 930
+          ok = True
+          for market in (os.environ['MARKET'],):
+              start = time.time()
+              feed = Feed(end)
+              report = None
+              try:
+                  with tempfile.TemporaryDirectory() as d:
+                      report = scan(market, datetime.now(ZoneInfo(MARKET_TIMEZONE[market])),
+                                    feed, d, ai=market == 'tw')
+                  if not report:
+                      raise Unavailable('closed')
+                  body = render(report)
+                  print(market, report['coverage'], len(report['candidates']), len(report['watch']))
+              except Exception as exc:
+                  reason = str(exc) if isinstance(exc, Unavailable) else type(exc).__name__
+                  print(market, 'blocked', reason)
+                  body = ('台股' if market == 'tw' else '美股') + '｜資料未通過檢查，不提供名單。'
+                  if reason.startswith('coverage_below_98pct_'):
+                      body += f"\n{reason[-10:]} 名錄匹配 {feed.audit['matched_on_check']:,}／{feed.audit['directory_size']:,}，未達 98%。"
+                  elif reason == 'insufficient_valid_latest':
+                      body += f"\n最新有效行情 {feed.audit['latest_valid']:,}／{feed.audit['directory_size']:,}，未達 98%。"
+                  elif reason.startswith('www.tpex.org.tw'):
+                      body += '\n櫃買中心行情暫時無法取得。'
+                  if feed.audit.get("gap_checks"):
+                      body += '\n' + gap_text(feed.audit)
+                  ok = False
+              if market == 'tw':
+                  ai = report['ai'] if report else None
+                  if not ai or ai['status'] == 'skipped':
+                      ai = summarize([{'evidence': [{'title': 'Test announcement of annual results'}]}],
+                                     True, deadline=end)
+                      body += '\n獨立摘要連線測試' + ('成功' if ai['status'] == 'ok' else '未通過')
+                  print('Gemini', ai)
+                  ok = ok and ai['status'] == 'ok'
+              print(market, feed.audit, feed.calls, round(time.time() - start, 1))
+              try:
+                  telegram('【手動測試｜非正式盤前報告】\n' + body)
+                  print(market, 'Telegram accepted')
+              except Exception:
+                  print(market, 'Telegram failed')
+                  ok = False
+          if not ok:
+              raise SystemExit(1)
+          PY

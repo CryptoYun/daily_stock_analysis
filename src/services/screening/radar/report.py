@@ -87,6 +87,17 @@ LABELS = {
 }
 
 
+def gap_text(stats):
+    lines = []
+    for entry in stats.get("gap_checks", []):
+        lines.append(f'{entry["day"]}｜補回 {entry["recovered"]} · 有停牌紀錄 {entry["halt_record"]} · '
+                     f'零成交 {entry["no_trade"]} · 有量缺價 {entry["missing_price"]} · '
+                     f'其他缺漏 {entry["missing"]}')
+        if entry["unavailable"]:
+            lines.append("部分備援未取得或未通過核對，未推定為零成交。")
+    return "\n".join(lines)
+
+
 def render(report):
     stats = report["coverage"]
     tw = report["market"] == "TW"
@@ -95,6 +106,8 @@ def render(report):
     lines = [f'🔎 {market}盤前雷達｜{report["session_date"]}',
              f'日線截至 {report["data_as_of"]}　名錄匹配 {stats["matched"]:,}／{stats["universe"]:,}',
              f'正式 {len(picks)} 檔　觀察 {len(watch)} 檔　AI 摘要{LABELS.get(report["ai"]["status"], "未確認")}']
+    if stats.get("gap_checks"):
+        lines.append(gap_text(stats))
     if not picks and not watch:
         lines.append("無符合條件標的，未降低門檻。")
     if watch:
