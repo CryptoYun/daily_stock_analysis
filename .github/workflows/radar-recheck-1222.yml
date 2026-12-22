@@ -4,10 +4,14 @@ permissions:
   contents: read
 jobs:
   acceptance:
-    if: github.ref == 'refs/heads/main' && github.run_number == 1 && github.run_attempt == 1
+    if: github.ref == 'refs/heads/main' && github.run_number == 2 && github.run_attempt == 1
     environment: premarket-radar
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        market: [tw, us]
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v5
         with:
@@ -19,22 +23,23 @@ jobs:
           python -m pip install --only-binary=:all: exchange-calendars==4.13.4 pandas==3.0.6 PyYAML==6.0.5
       - name: Check adapters and both markets without production receipts
         env:
-          RADAR_MASSIVE_KEY: ${{ secrets.RADAR_MASSIVE_KEY }}
+          MARKET: ${{ matrix.market }}
+          RADAR_MASSIVE_KEY: ${{ matrix.market == 'us' && secrets.RADAR_MASSIVE_KEY || '' }}
           RADAR_BOT_TOKEN: ${{ secrets.RADAR_BOT_TOKEN }}
           RADAR_CHAT_ID: ${{ secrets.RADAR_CHAT_ID }}
           RADAR_FREE_CONFIRMED: ${{ vars.RADAR_FREE_CONFIRMED }}
           RADAR_GEMINI_MODEL: ${{ vars.RADAR_GEMINI_MODEL }}
-          RADAR_GEMINI_KEY: ${{ vars.RADAR_FREE_CONFIRMED == 'true' && secrets.RADAR_GEMINI_KEY || '' }}
+          RADAR_GEMINI_KEY: ${{ matrix.market == 'tw' && vars.RADAR_FREE_CONFIRMED == 'true' && secrets.RADAR_GEMINI_KEY || '' }}
         run: |
           python -u - <<'PY'
-          import time, tempfile
+          import os, time, tempfile
           from scripts.premarket_radar import Feed, scan, datetime, ZoneInfo, MARKET_TIMEZONE
           from scripts.premarket_radar import render, telegram, summarize, Unavailable
-          end = time.time() + 1080
+          end = time.time() + 930
           ok = True
-          for market in ('tw', 'us'):
+          for market in (os.environ['MARKET'],):
               start = time.time()
-              feed = Feed(min(start + (330 if market == 'tw' else 930), end))
+              feed = Feed(end)
               report = None
               try:
                   with tempfile.TemporaryDirectory() as d:
@@ -49,7 +54,11 @@ jobs:
                   print(market, 'blocked', reason)
                   body = ('台股' if market == 'tw' else '美股') + '｜資料未通過檢查，不提供名單。'
                   if reason.startswith('coverage_below_98pct_'):
-                      body += reason[-10:] + ' 行情匹配未達 98%。'
+                      body += f"\n{reason[-10:]} 名錄匹配 {feed.audit['matched_on_check']:,}／{feed.audit['directory_size']:,}，未達 98%。"
+                  elif reason == 'insufficient_valid_latest':
+                      body += f"\n最新有效行情 {feed.audit['latest_valid']:,}／{feed.audit['directory_size']:,}，未達 98%。"
+                  elif reason.startswith('www.tpex.org.tw'):
+                      body += '\n櫃買中心行情暫時無法取得。'
                   ok = False
               if market == 'tw':
                   ai = report['ai'] if report else None

@@ -199,27 +199,32 @@ class RadarTests(unittest.TestCase):
         feed.get.side_effect = [
             dict(results=stocks[:1000], next_url="https://api.massive.com/v3/reference/tickers?cursor=1"),
             dict(results=stocks[1000:2000], next_url="https://api.massive.com/v3/reference/tickers?cursor=2"),
-            dict(results=stocks[2000:]), dict(results=stocks), dict(results=[dict(ticker="A1")])]
+            dict(results=stocks[2000:]), dict(results=[dict(ticker="A1")])]
         names, ciks, blocked = us_list(feed, DATES, NOW.date())
         self.assertEqual((len(names), ciks["A1"], blocked), (2500, "0000001234", {"A1"}))
         self.assertNotIn("ETF", names)
 
-    def test_us_window_membership_is_independent_of_bars(self):
-        from src.services.screening.radar.market_data import us_list
-        first = {f"A{i}": "Stock" for i in range(2500)}
-        last = dict(first, NEW="Recent")
-        with patch("src.services.screening.radar.market_data.us_directory",
-                   side_effect=[(last, {"A1": "123"}), (first, {"A1": "456"})]):
-            f = Feed(time.time()+60)
-            f.get = Mock(return_value={"results": []})
-            names, _, blocked = us_list(f, DATES, NOW.date())
-            self.assertNotIn("NEW", names)
-            self.assertIn("A1", blocked)
-            self.assertEqual(f.audit["current_listings"], 2501)
-        with patch("src.services.screening.radar.market_data.us_directory",
-                   side_effect=[(last, {}), (dict(list(first.items())[100:]), {})]):
-            with self.assertRaisesRegex(Unavailable, "inconsistent_us_directories"):
-                us_list(f, DATES, NOW.date())
+    def test_recovery_requires_real_unadjusted_bars(self):
+        from src.services.screening.radar.market_data import recover_missing
+        names, history_rows = fixtures(100)
+        day = DATES[-2]
+        bars = dict(list(history_rows[day].items())[3:])
+        f = Feed(time.time()+900)
+        tick = int(datetime.combine(day, NOW.time(), NY).timestamp()*1000)
+        bar = dict(t=tick, c=5, h=6, v=20, vw=5)
+        def response(sym, adjusted=False):
+            return dict(status="OK", ticker=sym, adjusted=adjusted, results=[bar])
+        f.get = Mock(side_effect=[response("A0", True), response("A1")])
+        recover_missing(f, names, bars, day, 19, {})
+        self.assertNotIn("A0", bars)
+        self.assertEqual(bars["A1"], [5, 20, 100, 6, None, None])
+        self.assertEqual(len(names), 100)
+        self.assertEqual(len(bars), 98)
+        f.get = Mock(return_value={"status": "OK", "results": []})
+        recover_missing(f, names, {}, day, 19, {})
+        self.assertEqual(f.get.call_count, 0)
+        recover_missing(f, names, dict(list(bars.items())[4:]), day, 19, {})
+        self.assertEqual(f.get.call_count, 3)
 
     def test_incomplete_latest_blocks(self):
         n, b = fixtures(100)
@@ -268,6 +273,37 @@ class RadarTests(unittest.TestCase):
         f = Feed(time.time()+90)
         self.assertTrue(f.get("https://www.tpex.org.tw/")["ok"])
         self.assertEqual(f.calls["www.tpex.org.tw"], 2)
+
+    @patch("src.services.screening.radar.market_data.time.sleep")
+    @patch("src.services.screening.radar.market_data.request")
+    def test_tpex_525_english_fallback(self, request, sleep):
+        fields = ["Code", "Close", "Trading Shares", "Trans. Amount (NTD)", "High",
+                  "Latest Bid Price", "Latest Ask Price"]
+        day = NOW.date()
+        twse = {"date": "20261222", "tables": [{"fields": [
+            "證券代號", "收盤價", "成交股數", "成交金額", "最高價", "最後揭示買價", "最後揭示賣價"], "data": []}]}
+        tpex = {"date": "20261222", "tables": [{"fields": fields,
+                "data": [["1234", "11", "2,000", "22,000", "12", "10", "11"]]}]}
+        failure = HTTPError("mock", 525, "", {}, None)
+        request.side_effect = [twse, failure, tpex]
+        result = tw_day(Feed(time.time()+90), day)
+        self.assertIn("/en-us/", request.call_args.args[0])
+        self.assertEqual(result["1234.TWO"], [11, 2000, 22000, 12, 10, 11])
+        request.side_effect = [twse, failure, dict(tpex, date="20261221")]
+        with self.assertRaisesRegex(Unavailable, "wrong_trade_date"):
+            tw_day(Feed(time.time()+90), day)
+
+    def test_directory_rollover(self):
+        from src.services.screening.radar.market_data import tw_list
+        good = [dict(公司代號=str(i), 公司簡稱="公司", 出表日期="1151221") for i in range(1100, 1800)]
+        stale = [dict(row, 出表日期="1151218") for row in good]
+        feed = Mock()
+        feed.get.side_effect = [stale, good, good]
+        self.assertEqual(len(tw_list(feed, DATES, NOW.date())), 1400)
+        self.assertEqual(feed.get.call_count, 3)
+        feed.get.side_effect = [stale, stale]
+        with self.assertRaisesRegex(Unavailable, "stale_directory"):
+            tw_list(feed, DATES, NOW.date())
 
     def test_no_schedule(self):
         wf = CONFIG.parents[1] / ".github/workflows/01-premarket-radar.yml"
