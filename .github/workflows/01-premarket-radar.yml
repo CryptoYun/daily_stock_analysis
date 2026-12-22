@@ -1,0 +1,117 @@
+name: Premarket radar
+on:
+  workflow_dispatch:
+    inputs:
+      market:
+        type: choice
+        required: true
+        options: [tw, us]
+      deliver:
+        type: boolean
+        description: Send live Telegram report in the premarket window
+        default: false
+  # SCHEDULE_DISABLED: uncomment the following five lines only after live approval.
+  # schedule:
+  #   - cron: '30 8 * * 1-5'
+  #     timezone: 'Asia/Taipei'
+  #   - cron: '0 9 * * 1-5'
+  #     timezone: 'America/New_York'
+
+permissions:
+  contents: read
+concurrency:
+  group: radar-${{ inputs.market || (github.event.schedule == '30 8 * * 1-5' && 'tw' || 'us') }}
+  cancel-in-progress: false
+env:
+  MARKET: ${{ inputs.market || (github.event.schedule == '30 8 * * 1-5' && 'tw' || 'us') }}
+  LIVE: ${{ github.event_name == 'schedule' || inputs.deliver }}
+
+jobs:
+  scan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: premarket-radar
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - id: day
+        shell: bash
+        run: |
+          if [[ "$MARKET" == tw ]]; then zone=Asia/Taipei; else zone=America/New_York; fi
+          echo "date=$(TZ=$zone date +%F)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: receipt
+        if: env.LIVE == 'true'
+        with:
+          path: .radar/${{ env.MARKET }}/*.sent
+          key: radar-sent-v1-${{ env.MARKET }}-${{ steps.day.outputs.date }}
+      - uses: actions/cache@v4
+        if: vars.RADAR_ALLOW_SHARED_BARS == 'true' && steps.receipt.outputs.cache-hit != 'true'
+        with:
+          path: .radar/bars/${{ env.MARKET }}
+          key: radar-bars-v1-${{ env.MARKET }}-${{ steps.day.outputs.date }}
+          restore-keys: |
+            radar-bars-v1-${{ env.MARKET }}-
+      - name: Install only the radar runtime
+        if: steps.receipt.outputs.cache-hit != 'true'
+        run: |
+          python -m pip install --only-binary=:all: exchange-calendars==4.13.4 pandas==3.0.6 PyYAML==6.0.5
+      - name: Run screening
+        if: steps.receipt.outputs.cache-hit != 'true'
+        env:
+          RADAR_MASSIVE_KEY: ${{ env.MARKET == 'us' && secrets.RADAR_MASSIVE_KEY || '' }}
+          RADAR_SEC_CONTACT: ${{ env.MARKET == 'us' && secrets.RADAR_SEC_CONTACT || '' }}
+          RADAR_FREE_CONFIRMED: ${{ vars.RADAR_FREE_CONFIRMED }}
+          RADAR_GEMINI_MODEL: ${{ vars.RADAR_GEMINI_MODEL }}
+          RADAR_GEMINI_KEY: ${{ env.LIVE == 'true' && vars.RADAR_FREE_CONFIRMED == 'true' && secrets.RADAR_GEMINI_KEY || '' }}
+          RADAR_BOT_TOKEN: ${{ env.LIVE == 'true' && secrets.RADAR_BOT_TOKEN || '' }}
+          RADAR_CHAT_ID: ${{ env.LIVE == 'true' && secrets.RADAR_CHAT_ID || '' }}
+        run: |
+          args=(--market "$MARKET")
+          if [[ "$LIVE" == true ]]; then args+=(--send); fi
+          python -m scripts.premarket_radar "${args[@]}"
+      - uses: actions/cache/save@v4
+        if: env.LIVE == 'true' && steps.receipt.outputs.cache-hit != 'true' && hashFiles('.radar/*/*.sent') != ''
+        with:
+          path: .radar/${{ env.MARKET }}/*.sent
+          key: radar-sent-v1-${{ env.MARKET }}-${{ steps.day.outputs.date }}
+      - name: Publish review JSON only when explicitly permitted
+        if: vars.RADAR_ALLOW_PUBLIC_JSON == 'true' && hashFiles('.radar/*/report.json') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: radar-${{ env.MARKET }}-${{ github.run_id }}
+          path: .radar/${{ env.MARKET }}/report.json
+          include-hidden-files: true
+          retention-days: 1
+
+  alert:
+    needs: scan
+    if: always() && needs.scan.result == 'failure' && (github.event_name == 'schedule' || inputs.deliver)
+    runs-on: ubuntu-latest
+    environment: premarket-radar
+    timeout-minutes: 2
+    steps:
+      - name: Notify without installing the scan dependencies
+        env:
+          RADAR_BOT_TOKEN: ${{ secrets.RADAR_BOT_TOKEN }}
+          RADAR_CHAT_ID: ${{ secrets.RADAR_CHAT_ID }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+          try:
+              token = os.environ["RADAR_BOT_TOKEN"]
+              body = {"chat_id": os.environ["RADAR_CHAT_ID"],
+                      "text": os.environ["MARKET"].upper() + " 盤前雷達未完成或逾時，請檢查 Actions。"}
+              req = urllib.request.Request("https://api.telegram.org/bot" + token + "/sendMessage",
+                  json.dumps(body).encode(), {"Content-Type":"application/json"})
+              with urllib.request.urlopen(req, timeout=10) as response:
+                  if not json.load(response)["ok"]:
+                      raise ValueError
+          except Exception:
+              raise SystemExit("Radar notification unavailable") from None
+          PY
