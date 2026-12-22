@@ -103,6 +103,8 @@ class RadarTests(unittest.TestCase):
         feed = Mock()
         feed.get.return_value = dict(status="OK", adjusted=False, results=[row])
         self.assertEqual(us_day(feed, NOW.date())["ABC"][2], 270)
+        feed.get.return_value["results"].append(dict(row, T="ONLYOTC", otc=True))
+        self.assertNotIn("ONLYOTC", us_day(feed, NOW.date(), expanded=True))
         feed.get.return_value["results"].append(row)
         self.assertIsNone(us_day(feed, NOW.date())["ABC"])
         with self.assertRaises(Unavailable):
@@ -201,6 +203,23 @@ class RadarTests(unittest.TestCase):
         names, ciks, blocked = us_list(feed, DATES, NOW.date())
         self.assertEqual((len(names), ciks["A1"], blocked), (2500, "0000001234", {"A1"}))
         self.assertNotIn("ETF", names)
+
+    def test_us_window_membership_is_independent_of_bars(self):
+        from src.services.screening.radar.market_data import us_list
+        first = {f"A{i}": "Stock" for i in range(2500)}
+        last = dict(first, NEW="Recent")
+        with patch("src.services.screening.radar.market_data.us_directory",
+                   side_effect=[(last, {"A1": "123"}), (first, {"A1": "456"})]):
+            f = Feed(time.time()+60)
+            f.get = Mock(return_value={"results": []})
+            names, _, blocked = us_list(f, DATES, NOW.date())
+            self.assertNotIn("NEW", names)
+            self.assertIn("A1", blocked)
+            self.assertEqual(f.audit["current_listings"], 2501)
+        with patch("src.services.screening.radar.market_data.us_directory",
+                   side_effect=[(last, {}), (dict(list(first.items())[100:]), {})]):
+            with self.assertRaisesRegex(Unavailable, "inconsistent_us_directories"):
+                us_list(f, DATES, NOW.date())
 
     def test_incomplete_latest_blocks(self):
         n, b = fixtures(100)

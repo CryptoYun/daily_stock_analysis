@@ -211,6 +211,8 @@ def us_day(feed, day, *, expanded=False):
     for r in data["results"]:
         if datetime.fromtimestamp(r["t"]/1000, NY).date() != day:
             raise Unavailable("wrong_trade_date")
+        if r.get("otc", False) is not False:
+            continue
         symbol = r["T"]
         close, vol, vw, high = [number(r.get(k)) for k in ("c", "v", "vw", "h")]
         if symbol in rows or not all((close, vol, vw, high)):
