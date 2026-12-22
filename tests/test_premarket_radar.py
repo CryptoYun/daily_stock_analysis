@@ -103,6 +103,8 @@ class RadarTests(unittest.TestCase):
         feed = Mock()
         feed.get.return_value = dict(status="OK", adjusted=False, results=[row])
         self.assertEqual(us_day(feed, NOW.date())["ABC"][2], 270)
+        feed.get.return_value["results"].append(dict(row, T="ONLYOTC", otc=True))
+        self.assertNotIn("ONLYOTC", us_day(feed, NOW.date(), expanded=True))
         feed.get.return_value["results"].append(row)
         self.assertIsNone(us_day(feed, NOW.date())["ABC"])
         with self.assertRaises(Unavailable):
@@ -181,7 +183,11 @@ class RadarTests(unittest.TestCase):
             result = scan("us", NOW, feed, "unused")
         self.assertFalse(result["candidates"])
         self.assertEqual(len(result["watch"]), 10)
-        self.assertIn("N/A", render(result))
+        text = render(result)
+        self.assertIn("僅供觀察", text)
+        self.assertIn("未設定聯絡信箱", text)
+        self.assertNotIn("no_verified_catalyst", text)
+        self.assertIn("前收價差 未驗證", text)
         self.assertEqual(result["ai"]["calls"], 0)
 
     def test_paginated_us_list(self):
@@ -193,10 +199,27 @@ class RadarTests(unittest.TestCase):
         feed.get.side_effect = [
             dict(results=stocks[:1000], next_url="https://api.massive.com/v3/reference/tickers?cursor=1"),
             dict(results=stocks[1000:2000], next_url="https://api.massive.com/v3/reference/tickers?cursor=2"),
-            dict(results=stocks[2000:]), dict(results=[dict(ticker="A1")])]
+            dict(results=stocks[2000:]), dict(results=stocks), dict(results=[dict(ticker="A1")])]
         names, ciks, blocked = us_list(feed, DATES, NOW.date())
         self.assertEqual((len(names), ciks["A1"], blocked), (2500, "0000001234", {"A1"}))
         self.assertNotIn("ETF", names)
+
+    def test_us_window_membership_is_independent_of_bars(self):
+        from src.services.screening.radar.market_data import us_list
+        first = {f"A{i}": "Stock" for i in range(2500)}
+        last = dict(first, NEW="Recent")
+        with patch("src.services.screening.radar.market_data.us_directory",
+                   side_effect=[(last, {"A1": "123"}), (first, {"A1": "456"})]):
+            f = Feed(time.time()+60)
+            f.get = Mock(return_value={"results": []})
+            names, _, blocked = us_list(f, DATES, NOW.date())
+            self.assertNotIn("NEW", names)
+            self.assertIn("A1", blocked)
+            self.assertEqual(f.audit["current_listings"], 2501)
+        with patch("src.services.screening.radar.market_data.us_directory",
+                   side_effect=[(last, {}), (dict(list(first.items())[100:]), {})]):
+            with self.assertRaisesRegex(Unavailable, "inconsistent_us_directories"):
+                us_list(f, DATES, NOW.date())
 
     def test_incomplete_latest_blocks(self):
         n, b = fixtures(100)
@@ -204,6 +227,47 @@ class RadarTests(unittest.TestCase):
             b[DATES[-1]][f"A{i}"] = None
         with self.assertRaises(Unavailable):
             choose(n, b)
+
+    @patch.dict(os.environ, {"RADAR_FREE_CONFIRMED": "true", "RADAR_GEMINI_KEY": "dummy",
+                             "RADAR_GEMINI_MODEL": "gemini-2.5-flash"}, clear=True)
+    @patch("src.services.screening.radar.report.time.sleep")
+    def test_busy_retry_and_stop(self, sleep):
+        rows = [{"evidence": [{"title": "Fact only"}]}]
+        busy = HTTPError("mock", 503, "", {}, None)
+        payload = json.dumps([dict(i=0, extract="Fact", risk="timing")])
+        valid = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": payload}]}}]}
+        send = Mock(side_effect=[busy, valid])
+        self.assertEqual(summarize(rows, True, send)["status"], "ok")
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(summarize(rows, True, Mock(side_effect=busy))["calls"], 3)
+        self.assertEqual(summarize(rows, True, send, deadline=0)["calls"], 0)
+        send = Mock(side_effect=[busy, HTTPError("mock", 429, "", {}, None)])
+        self.assertEqual(summarize(rows, True, send)["status"], "quota_stopped")
+        self.assertEqual(send.call_count, 2)
+
+    def test_missing_only_bulk_recovery(self):
+        names, bars = fixtures(100)
+        d = DATES[0]
+        missing = dict(list(bars[d].items())[3:])
+        missing["A5"] = None
+        for fallback, expected in [(bars[d], True), ({"OTC": bars[d]["A0"]}, False)]:
+            with tempfile.TemporaryDirectory() as folder, patch(
+                    "src.services.screening.radar.market_data.us_day", side_effect=[missing.copy(), fallback]):
+                if expected:
+                    data = history(None, "us", [d], names, folder)
+                    self.assertIsNone(data[d]["A5"])
+                    self.assertEqual(len(data[d]), 100)
+                else:
+                    with self.assertRaisesRegex(Unavailable, "coverage_below"):
+                        history(None, "us", [d], names, folder)
+
+    @patch("src.services.screening.radar.market_data.time.sleep")
+    @patch("src.services.screening.radar.market_data.request")
+    def test_exchange_retry(self, request, sleep):
+        request.side_effect = [TimeoutError(), {"ok": True}]
+        f = Feed(time.time()+90)
+        self.assertTrue(f.get("https://www.tpex.org.tw/")["ok"])
+        self.assertEqual(f.calls["www.tpex.org.tw"], 2)
 
     def test_no_schedule(self):
         wf = CONFIG.parents[1] / ".github/workflows/01-premarket-radar.yml"

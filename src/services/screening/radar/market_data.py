@@ -1,5 +1,7 @@
 """Read public exchange reports and Massive Basic. Cache only date-checked raw bars."""
+import csv
 import gzip
+import io
 import json
 import math
 import os
@@ -18,6 +20,7 @@ OTC = "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes"
 SOURCES = {"L": "https://openapi.twse.com.tw/v1/opendata/t187ap",
            "O": "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap"}
 MASSIVE = "https://api.massive.com"
+OTC_LIST = "https://mopsfin.twse.com.tw/opendata/t187ap03_O.csv"
 NY = ZoneInfo("America/New_York")
 
 
@@ -32,8 +35,15 @@ def request(url, headers=None, payload=None):
     if payload is not None:
         req.data = json.dumps(payload).encode()
         req.add_header("Content-Type", "application/json")
-    with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=12) as res:
-        return json.loads(res.read(32 << 20).decode("utf-8-sig"))
+    tw = urlsplit(url).hostname in {"www.tpex.org.tw", "mopsfin.twse.com.tw", "www.twse.com.tw"}
+    if tw:
+        req.add_header("Accept-Encoding", "gzip")
+    with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=25 if tw else 12) as res:
+        stream = gzip.GzipFile(fileobj=res) if res.headers.get("Content-Encoding") == "gzip" else res
+        raw = stream.read(32 << 20).decode("utf-8-sig")
+        if url == OTC_LIST:
+            return list(csv.DictReader(io.StringIO(raw)))
+        return json.loads(raw)
 
 
 class Feed:
@@ -41,6 +51,7 @@ class Feed:
         self.deadline = deadline
         self.ready = {}
         self.calls = {}
+        self.audit = {}
 
     def get(self, url, headers=None):
         host = urlsplit(url).hostname
@@ -49,8 +60,11 @@ class Feed:
             if not key:
                 raise Unavailable("missing_massive_key")
             headers = {"Authorization": "Bearer " + key}
+        return self._fetch(url, headers, host, 2 if host in {"www.tpex.org.tw", "www.twse.com.tw"} else 0)
+
+    def _fetch(self, url, headers, host, retries):
         delay = max(0, self.ready.get(host, 0) - time.monotonic())
-        if time.time() + delay + 13 >= self.deadline:
+        if time.time() + delay + (26 if host.endswith(".tw") else 13) >= self.deadline:
             raise Unavailable("time_budget")
         time.sleep(delay)
         interval = {"api.massive.com": 12.5, "data.sec.gov": .5}.get(host, 1.1)
@@ -59,7 +73,12 @@ class Feed:
         try:
             return request(url, headers)
         except Exception as exc:
-            raise Unavailable(host + "_" + str(getattr(exc, "code", "unavailable"))) from None
+            code = getattr(exc, "code", None)
+            if retries and (code in (502, 503, 504) or isinstance(exc, OSError) and code is None):
+                time.sleep(3 if retries == 2 else 8)
+                return self._fetch(url, headers, host, retries - 1)
+            reason = code or type(getattr(exc, "reason", exc)).__name__
+            raise Unavailable(f"{host}_{reason}") from None
 
 
 def number(value):
@@ -77,7 +96,17 @@ def roc(raw):
 def tw_list(feed, dates, session):
     result = {}
     for board, root in SOURCES.items():
-        rows = feed.get(root + "03_" + board)
+        if board == "O":
+            try:
+                rows = feed.get(OTC_LIST)
+                if len(rows) < 700 or not all("公司代號" in r and "出表日期" in r for r in rows):
+                    raise Unavailable("invalid_mops_directory")
+                if not all(dates[-1] <= roc(r["出表日期"]) <= session for r in rows):
+                    raise Unavailable("stale_mops_directory")
+            except (Unavailable, ValueError, TypeError):
+                rows = feed.get(root + "03_O")
+        else:
+            rows = feed.get(root + "03_L")
         count = 0
         for r in rows:
             if not dates[-1] <= roc(r.get("出表日期") or r.get("Date")) <= session:
@@ -135,28 +164,46 @@ def pages(feed, path, **params):
     raise Unavailable("pagination_limit")
 
 
-def us_list(feed, dates, session):
+def us_directory(feed, day):
     # Reference data identifies common stocks explicitly. Never infer from names.
     names, ciks, exchanges = {}, {}, set()
     for r in pages(feed, "/v3/reference/tickers", market="stocks", active="true",
-                   type="CS", date=str(dates[-1]), limit=1000):
+                   type="CS", date=str(day), limit=1000):
         if r.get("primary_exchange") not in {"XNAS", "XNYS", "XASE"} or r.get("type") != "CS":
             continue
         symbol = r["ticker"]
         if re.fullmatch(r"[A-Z][A-Z0-9.]{0,11}", symbol):
+            if symbol in names:
+                raise Unavailable("duplicate_us_listing")
             names[symbol] = r["name"]
             exchanges.add(r["primary_exchange"])
             if r.get("cik"):
                 ciks[symbol] = str(r["cik"]).zfill(10)
     if len(names) < 2500 or len(exchanges) != 3:
         raise Unavailable("short_us_directory")
+    return names, ciks
+
+
+def us_list(feed, dates, session):
+    names, ciks = us_directory(feed, dates[-1])
+    first, old_ciks = us_directory(feed, dates[0])
+    # Membership is determined independently of bars, never from missing quotes.
+    eligible = {s: n for s, n in names.items() if s in first}
+    if len(eligible) < max(2500, .98 * len(names), .98 * len(first)):
+        raise Unavailable("inconsistent_us_directories")
+    if isinstance(feed, Feed):
+        feed.current_us = set(names)
+        feed.audit.update(current_listings=len(names), first_listings=len(first),
+                          outside_window=len(names) - len(eligible))
+    changed = {s for s in eligible if s in old_ciks and s in ciks and old_ciks[s] != ciks[s]}
     splits = pages(feed, "/stocks/v1/splits", limit=1000,
                    **{"execution_date.gte": str(dates[0]), "execution_date.lte": str(session)})
-    return names, ciks, {r["ticker"] for r in splits}
+    return eligible, ciks, changed | {r["ticker"] for r in splits}
 
 
-def us_day(feed, day):
-    data = feed.get(f"{MASSIVE}/v2/aggs/grouped/locale/us/market/stocks/{day}?adjusted=false&include_otc=false")
+def us_day(feed, day, *, expanded=False):
+    path = f"{MASSIVE}/v2/aggs/grouped/locale/us/market/stocks/{day}"
+    data = feed.get(path + "?adjusted=false&include_otc=" + ("true" if expanded else "false"))
     if (data.get("status") != "OK" or data.get("adjusted") is not False
             or data.get("resultsCount", len(data["results"])) != len(data["results"])):
         raise Unavailable("bad_grouped_response")
@@ -164,6 +211,8 @@ def us_day(feed, day):
     for r in data["results"]:
         if datetime.fromtimestamp(r["t"]/1000, NY).date() != day:
             raise Unavailable("wrong_trade_date")
+        if r.get("otc", False) is not False:
+            continue
         symbol = r["T"]
         close, vol, vw, high = [number(r.get(k)) for k in ("c", "v", "vw", "h")]
         if symbol in rows or not all((close, vol, vw, high)):
@@ -190,6 +239,20 @@ def history(feed, market, dates, names, cache):
                 pass
         if len(names.keys() & bars.keys()) < len(names)*.98:
             bars = (tw_day if market == "tw" else us_day)(feed, d)
+            if market == "us" and len(names.keys() & bars.keys()) < len(names)*.98:
+                # A second bulk response can only supply missing exchange-listed symbols.
+                extra = us_day(feed, d, expanded=True)
+                for ticker in names.keys() - bars.keys():
+                    if extra.get(ticker) and all(v > 0 for v in extra[ticker][:4]):
+                        bars[ticker] = extra[ticker]
+            if isinstance(feed, Feed):
+                matched = len(names.keys() & bars.keys())
+                if market == "us" and d == dates[-1] and hasattr(feed, "current_us"):
+                    valid = sum(bool(bars.get(k)) and bars[k][1] > 0 for k in feed.current_us)
+                    feed.audit["current_valid"] = valid
+                    if valid < .98 * len(feed.current_us):
+                        raise Unavailable("insufficient_valid_latest")
+                print("Coverage", market, d, matched, len(names), flush=True)
             if len(names.keys() & bars.keys()) < len(names)*.98:
                 raise Unavailable("coverage_below_98pct_" + str(d))
             tmp = path.with_suffix(".tmp")

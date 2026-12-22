@@ -1,7 +1,8 @@
-"""Minimal outbound adapters. Plain text, no third-party fallbacks or retries."""
+"""Minimal outbound adapters. Plain text, no third-party fallbacks or paid upgrades."""
 import json
 import os
 import re
+import time
 from urllib.error import HTTPError
 
 from .events import clean
@@ -11,7 +12,7 @@ from .selection import Unavailable
 RISKS = {"timing": "事件時效", "unclear": "影響未明", "priced_in": "可能已反映", "volatility": "波動風險"}
 
 
-def summarize(rows, enabled, send=request):
+def summarize(rows, enabled, send=request, *, deadline=None):
     # Model can select only verbatim text and predefined risk labels, never metrics.
     source = [[e["title"] for e in row["evidence"]] for row in rows]
     if not enabled or not any(source):
@@ -30,8 +31,21 @@ def summarize(rows, enabled, send=request):
             "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 1500}}
     result = {"status": "invalid_response", "calls": 1, "model": model}
     try:
-        data = send(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                    {"x-goog-api-key": key}, body)
+        for attempt, delay in enumerate((0, 4, 12), 1):
+            if deadline is not None and time.time() + delay + 13 >= deadline:
+                result["status"] = "time_budget"
+                result["calls"] = attempt - 1
+                return result
+            if delay:
+                time.sleep(delay)
+            result["calls"] = attempt
+            try:
+                data = send(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                            {"x-goog-api-key": key}, body)
+                break
+            except HTTPError as err:
+                if err.code != 503 or attempt == 3:
+                    raise
         result["tokens"] = {k: v for k, v in data.get("usageMetadata", {}).items()
                             if k.endswith("TokenCount") and type(v) is int}
         candidate = data["candidates"][0]
@@ -52,38 +66,62 @@ def summarize(rows, enabled, send=request):
             rows[i]["ai"] = val
         result["status"] = "ok"
     except HTTPError as exc:
-        result["status"] = "quota_stopped" if exc.code == 429 else "http_error"
+        result["http_status"] = exc.code
+        result["status"] = {429: "quota_stopped", 503: "busy"}.get(exc.code, "http_error")
     except Exception:
         result["status"] = "unavailable"
     return result
 
 
+LABELS = {
+    "no_verified_catalyst": "未核實催化事件", "extreme_volume": "成交量極端放大",
+    "spread_unverified": "價差未驗證", "social_spike": "社群熱度異常",
+    "no_verified_bid_ask": "缺買賣報價，全部僅供觀察", "social_unavailable": "社群資料缺漏",
+    "official_disclosures_only": "僅查官方公告", "sec_contact_missing": "未設定聯絡信箱，未查美國公告",
+    "sec_incomplete": "美國公告不完整", "social_page1_time_unverified": "社群僅首頁，時效未驗證",
+    "social_timeout": "社群查詢逾時", "ai_time_budget": "摘要時間不足",
+    "L_disclosures_incomplete": "上市公告不完整", "O_disclosures_incomplete": "上櫃公告不完整",
+    "ok": "已完成", "skipped": "未執行", "busy": "服務忙碌", "invalid_response": "回覆未通過核對",
+    "free_tier_not_confirmed": "免費設定未確認", "time_budget": "時間不足",
+    "quota_stopped": "額度受限，已停止", "http_error": "請求失敗", "unavailable": "服務不可用",
+}
+
+
 def render(report):
     stats = report["coverage"]
-    entries = report["candidates"] + report["watch"]
-    lines = [f'{report["market"]} 盤前雷達 {report["session_date"]} ｜日線 {report["data_as_of"]}',
-             f'名錄匹配 {stats["matched"]}/{stats["universe"]} ｜正式 {len(report["candidates"])} ｜觀察 {len(report["watch"])}',
-             f'AI {report["ai"]["status"]} ｜成交額 {report["currency"]} {report["amount_basis"]}',
-             '價差取前收盤，未驗證者只供觀察。社群為提及數，非即時。']
-    if not entries:
+    tw = report["market"] == "TW"
+    market, unit = ("台股", "新台幣") if tw else ("美股", "美元估算")
+    picks, watch = report["candidates"], report["watch"]
+    lines = [f'🔎 {market}盤前雷達｜{report["session_date"]}',
+             f'日線截至 {report["data_as_of"]}　名錄匹配 {stats["matched"]:,}／{stats["universe"]:,}',
+             f'正式 {len(picks)} 檔　觀察 {len(watch)} 檔　AI 摘要{LABELS.get(report["ai"]["status"], "未確認")}']
+    if not picks and not watch:
         lines.append("無符合條件標的，未降低門檻。")
-    for r in entries:
-        label = "觀察" if r["spread_pct"] is None else "正式"
-        spread = "N/A" if label == "觀察" else f'{r["spread_pct"]:.2f}%'
-        event = r["evidence"][0]["title"] if r["evidence"] else "N/A"
-        social = r["social_mentions"] if r["social_mentions"] is not None else "N/A"
-        lines += [f'[{label}] {r["symbol"]} {clean(r["name"], 14)} ｜{r["score"]:.1f}分',
-                  f'RVOL {r["volume_ratio_20d"]:.2f}× ｜額 {r["amount"]:,.0f} ｜價差 {spread}',
-                  f'趨勢 {r["trend"]}/100 ｜社群 {social} ｜公告 {clean(event, 60)}']
+    if watch:
+        lines.append("👁 觀察區缺少可驗證價差，不列入正式名單。")
+    for idx, r in enumerate(picks + watch, 1):
+        verified = r["spread_pct"] is not None
+        label = "正式入選" if verified else "僅供觀察"
+        spread = f'{r["spread_pct"]:.2f}%' if verified else "未驗證"
+        count = r["social_mentions"]
+        social = f"{count} 次" if count is not None else "缺資料"
+        lines += ["", f'{idx:02d}｜{r["symbol"]} {clean(r["name"], 18)} · {label}',
+                  f'評分 {r["score"]:.1f}　趨勢 {r["trend"]}/100　量比 {r["volume_ratio_20d"]:.2f} 倍',
+                  f'成交額 {r["amount"]/1e8:,.2f} 億{unit}　前收價差 {spread}',
+                  f'社群 {social}　公告 ' + (clean(r["evidence"][0]["title"], 60) if r["evidence"] else "未核實")]
         if "ai" in r:
-            lines.append("AI 摘錄 " + r["ai"]["extract"] + " ｜" + r["ai"]["risk"])
-        if r["risk_flags"]:
-            lines.append("注意 " + ", ".join(r["risk_flags"]))
+            lines.append("摘要｜" + r["ai"]["extract"] + " · " + r["ai"]["risk"])
+        flags = [LABELS.get(k, "風險未確認") for k in r["risk_flags"]
+                 if k not in ("no_verified_catalyst", "spread_unverified")]
+        if flags:
+            lines.append("⚠ " + "、".join(flags))
         if r["evidence"]:
             lines.append(r["evidence"][0]["url"])
-    if report["issues"]:
-        lines.append("資料限制 " + ", ".join(report["issues"])[:230])
-    lines.append("僅供研究，未執行交易。")
+    issues = dict.fromkeys("部分公司缺申報識別碼" if k.startswith("no_cik_")
+                           else LABELS.get(k, "部分資料未核實") for k in report["issues"])
+    if issues:
+        lines += ["", "資料限制｜" + "、".join(issues)]
+    lines.append("量比採前一交易日對前 20 日均量。僅供研究，未執行交易。")
     return "\n".join(lines)
 
 
