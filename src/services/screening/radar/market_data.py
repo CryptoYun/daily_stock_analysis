@@ -20,7 +20,7 @@ OTC = "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes"
 SOURCES = {"L": "https://openapi.twse.com.tw/v1/opendata/t187ap",
            "O": "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap"}
 MASSIVE = "https://api.massive.com"
-OTC_LIST = "https://mopsfin.twse.com.tw/opendata/t187ap03_O.csv"
+MOPS_LISTS = {b: f"https://mopsfin.twse.com.tw/opendata/t187ap03_{b}.csv" for b in SOURCES}
 NY = ZoneInfo("America/New_York")
 
 
@@ -41,7 +41,7 @@ def request(url, headers=None, payload=None):
     with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=25 if tw else 12) as res:
         stream = gzip.GzipFile(fileobj=res) if res.headers.get("Content-Encoding") == "gzip" else res
         raw = stream.read(32 << 20).decode("utf-8-sig")
-        if url == OTC_LIST:
+        if url in MOPS_LISTS.values():
             return list(csv.DictReader(io.StringIO(raw)))
         return json.loads(raw)
 
@@ -98,17 +98,15 @@ def roc(raw):
 def tw_list(feed, dates, session):
     result = {}
     for board, root in SOURCES.items():
-        if board == "O":
-            try:
-                rows = feed.get(OTC_LIST)
-                if len(rows) < 700 or not all("公司代號" in r and "出表日期" in r for r in rows):
-                    raise Unavailable("invalid_mops_directory")
-                if not all(dates[-1] <= roc(r["出表日期"]) <= session for r in rows):
-                    raise Unavailable("stale_mops_directory")
-            except (Unavailable, ValueError, TypeError):
-                rows = feed.get(root + "03_O")
-        else:
-            rows = feed.get(root + "03_L")
+        try:
+            rows = feed.get(MOPS_LISTS[board])
+            codes = {r["公司代號"] for r in rows if re.fullmatch(r"[1-9][0-9]{3}", r["公司代號"])}
+            if len(codes) < 700 or not all(r["公司簡稱"] for r in rows):
+                raise Unavailable("invalid_mops_directory")
+            if not all(dates[-1] <= roc(r["出表日期"]) <= session for r in rows):
+                raise Unavailable("stale_mops_directory")
+        except (Unavailable, KeyError, ValueError, TypeError):
+            rows = feed.get(root + "03_" + board)
         count = 0
         for r in rows:
             if not dates[-1] <= roc(r.get("出表日期") or r.get("Date")) <= session:

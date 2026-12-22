@@ -293,6 +293,18 @@ class RadarTests(unittest.TestCase):
         with self.assertRaisesRegex(Unavailable, "wrong_trade_date"):
             tw_day(Feed(time.time()+90), day)
 
+    def test_directory_rollover(self):
+        from src.services.screening.radar.market_data import tw_list
+        good = [dict(公司代號=str(i), 公司簡稱="公司", 出表日期="1151221") for i in range(1100, 1800)]
+        stale = [dict(row, 出表日期="1151218") for row in good]
+        feed = Mock()
+        feed.get.side_effect = [stale, good, good]
+        self.assertEqual(len(tw_list(feed, DATES, NOW.date())), 1400)
+        self.assertEqual(feed.get.call_count, 3)
+        feed.get.side_effect = [stale, stale]
+        with self.assertRaisesRegex(Unavailable, "stale_directory"):
+            tw_list(feed, DATES, NOW.date())
+
     def test_no_schedule(self):
         wf = CONFIG.parents[1] / ".github/workflows/01-premarket-radar.yml"
         text = wf.read_text(encoding="utf8")
