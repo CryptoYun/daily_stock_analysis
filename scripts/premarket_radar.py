@@ -31,6 +31,8 @@ def scan(market, now, feed, cache, ai=False):
         names, ciks, blocked = us_list(feed, dates, now.date())
     bars = history(feed, market, dates, names, cache)
     rows, audit = preliminary(market, names, bars, dates, limits, blocked)
+    if isinstance(feed, Feed):
+        audit.update(feed.audit)
     events, social, issues = collect(feed, market, rows, ciks, now, os.getenv("RADAR_SEC_CONTACT", ""))
     picks, watch = rank(rows, events, social, now)
     for row in picks + watch:
@@ -43,7 +45,7 @@ def scan(market, now, feed, cache, ai=False):
     if feed.deadline - time.time() < 45:
         issues.append("ai_time_budget")
         ai = False
-    result = summarize(picks + watch, ai)
+    result = summarize(picks + watch, ai, deadline=feed.deadline)
     return dict(schema_version="1.0", market=market.upper(), session_date=str(now.date()),
                 data_as_of=str(dates[-1]), cutoff=now.isoformat(), session_open=opening,
                 session_close=closing, history_sessions=dates, status="partial" if issues else "ok",
@@ -97,7 +99,7 @@ def main():
             raise Unavailable("insufficient_delivery_time")
         telegram(message)
         receipt.touch()
-    print("Completed", market, report["coverage"], report["ai"]["status"])
+    print("Completed", market, report["coverage"], report["ai"], feed.calls)
 
 
 if __name__ == "__main__":
