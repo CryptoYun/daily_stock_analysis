@@ -277,6 +277,10 @@ def history(feed, market, dates, names, cache):
                     recover_missing(feed, names, bars, d, dates.index(d), result.get(dates[-1], {}))
             if isinstance(feed, Feed):
                 matched = len(names.keys() & bars.keys())
+                feed.audit.update(last_checked=str(d), matched_on_check=matched, directory_size=len(names))
+                if d == dates[-1]:
+                    valid = sum(bool(bars.get(k)) and bars[k][1] > 0 for k in names)
+                    feed.audit["latest_valid"] = valid
                 print("Coverage", market, d, matched, len(names), flush=True)
             if len(names.keys() & bars.keys()) < len(names)*.98:
                 raise Unavailable("coverage_below_98pct_" + str(d))

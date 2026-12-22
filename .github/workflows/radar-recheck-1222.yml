@@ -54,7 +54,11 @@ jobs:
                   print(market, 'blocked', reason)
                   body = ('台股' if market == 'tw' else '美股') + '｜資料未通過檢查，不提供名單。'
                   if reason.startswith('coverage_below_98pct_'):
-                      body += reason[-10:] + ' 行情匹配未達 98%。'
+                      body += f"\n{reason[-10:]} 名錄匹配 {feed.audit['matched_on_check']:,}／{feed.audit['directory_size']:,}，未達 98%。"
+                  elif reason == 'insufficient_valid_latest':
+                      body += f"\n最新有效行情 {feed.audit['latest_valid']:,}／{feed.audit['directory_size']:,}，未達 98%。"
+                  elif reason.startswith('www.tpex.org.tw'):
+                      body += '\n櫃買中心行情暫時無法取得。'
                   ok = False
               if market == 'tw':
                   ai = report['ai'] if report else None
