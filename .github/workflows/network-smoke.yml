@@ -1,8 +1,6 @@
 name: Network Smoke
 
 on:
-  schedule:
-    - cron: '0 2 * * 1-5'
   workflow_dispatch:
 
 permissions:

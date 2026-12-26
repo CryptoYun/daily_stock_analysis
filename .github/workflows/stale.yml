@@ -1,12 +1,9 @@
 # 自动关闭过期的 Issues 和 PR
-# 每天检查一次，标记长时间无响应的 issues/PRs
+# 僅由人工啟動檢查
 
 name: Stale Issues & PRs
 
 on:
-  schedule:
-    # 每天 UTC 0:00（北京时间 8:00）检查一次
-    - cron: '0 0 * * *'
   workflow_dispatch:
     inputs:
       apply_changes:
