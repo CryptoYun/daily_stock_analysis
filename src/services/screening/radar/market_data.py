@@ -374,12 +374,10 @@ def history(feed, market, dates, names, cache):
             feed.audit["gap_checks"][-1].update(stats)
             print("Coverage", market, d, stats, feed.audit["gap_checks"][-1], flush=True)
         if not names or stats["acquired"] * 100 < len(names) * 98:
-            if not isinstance(feed, Feed) or not feed.audit_window:
-                raise Unavailable("coverage_below_98pct_" + str(d))
+            if not stats["valid"]:
+                raise Unavailable("no_valid_prices_" + str(d))
             failed.append(str(d))
-            continue
         result[d] = bars
-    if failed:
-        feed.audit["failed_days"] = failed
-        raise Unavailable("coverage_below_98pct_" + failed[0])
+    if failed and isinstance(feed, Feed):
+        feed.audit["warning_days"] = failed
     return result

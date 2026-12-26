@@ -65,20 +65,19 @@ jobs:
                   if not report:
                       raise Unavailable('closed')
                   body = render(report)
-                  print(market, report['coverage'], len(report['candidates']), len(report['watch']))
+                  stats = report["coverage"]
+                  warnings = [x for x in stats["daily"].values() if x["acquired"]*100 < 98*stats["universe"]]
+                  if len(stats["daily"]) != 21 or bool(warnings) != ("可能漏掉熱門股" in body):
+                      raise Unavailable("invalid_warning")
+                  print(market, "Result", "complete", stats["complete_eligible"], "warnings", len(warnings),
+                        "picks", len(report["candidates"]), "watch", len(report["watch"]))
               except Exception as exc:
                   reason = str(exc) if isinstance(exc, Unavailable) else type(exc).__name__
                   print(market, 'blocked', reason)
                   body = ('台股' if market == 'tw' else '美股') + '｜資料未通過檢查，不提供名單。'
-                  if reason.startswith('coverage_below_98pct_'):
-                      failed = feed.audit['failed_days']
-                      checks = [x for x in feed.audit['gap_checks'] if x['day'] in failed]
-                      worst = min(checks, key=lambda x: x['acquired'])
-                      body += f"\n{len(checks)} 日低於 98%，最低 {worst['day']} 取得 {worst['acquired']:,}／{worst['universe']:,}"
-                      body += '\n' + gap_text({'gap_checks': [worst]})
-                  elif reason.startswith('www.tpex.org.tw'):
+                  if reason.startswith('www.tpex.org.tw'):
                       body += '\n櫃買中心行情暫時無法取得。'
-                  if feed.audit.get("gap_checks") and not reason.startswith("coverage_below"):
+                  if feed.audit.get("gap_checks"):
                       body += '\n' + gap_text(feed.audit)
                   ok = False
               paths = list((Path(d) / market).glob("*.json.gz"))

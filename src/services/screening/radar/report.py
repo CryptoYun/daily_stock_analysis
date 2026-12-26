@@ -108,6 +108,8 @@ def render(report):
              f'日線截至 {report["data_as_of"]}　資料取得 {stats["acquired_latest"]:,}／{stats["universe"]:,}（{stats["acquired_latest"]/stats["universe"]:.2%}）',
              f'有效行情 {stats["valid_latest"]:,}（{stats["valid_latest"]/stats["universe"]:.2%}）　21 日最低取得率 {min(x["acquired"] for x in stats["daily"].values())/stats["universe"]:.2%}',
              f'正式 {len(picks)} 檔　觀察 {len(watch)} 檔　AI 摘要{LABELS.get(report["ai"]["status"], "未確認")}']
+    if stats.get("warning_days"):
+        lines.append(f'⚠️ {len(stats["warning_days"])} 日取得率低於 98%，缺漏個股已排除，可能漏掉熱門股。')
     if stats.get("gap_checks"):
         lines.append(gap_text(stats))
     if not picks and not watch:

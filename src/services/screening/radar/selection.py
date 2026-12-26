@@ -53,9 +53,12 @@ def preliminary(market, universe, history, dates, limits, blocked, gaps=None):
         stats, inactive = availability(universe, history[day], (gaps or {}).get(str(day), {}))
         daily[str(day)] = stats
         excluded.update(inactive)
-        if not universe or stats["acquired"] * 100 < 98 * len(universe):
-            raise Unavailable("coverage_below_98pct_" + str(day))
-    audit.update({"matched": len(universe.keys() & history[dates[-1]].keys()),
+        if not universe or not stats["valid"]:
+            raise Unavailable("no_valid_prices_" + str(day))
+    complete = sum(all(valid(history[d].get(k)) for d in dates) for k in universe if k not in excluded)
+    if not complete:
+        raise Unavailable("no_complete_history")
+    audit.update({"complete_eligible": complete, "matched": len(universe.keys() & history[dates[-1]].keys()),
                   "valid_latest": stats["valid"], "acquired_latest": stats["acquired"],
                   "inactive": len(excluded)})
     rows = []
@@ -104,7 +107,8 @@ def preliminary(market, universe, history, dates, limits, blocked, gaps=None):
                          spread_pct=spread, spread_basis="previous_close" if spread is not None else None,
                          risk_flags=["extreme_volume"] if rvol >= 8 else [],
                          base=.30*trend + .15*min(100, 25*rvol) + .15*liquidity))
-    audit = dict(audit, daily=daily)
+    audit = dict(audit, daily=daily, warning_days=sorted(
+        day for day, row in daily.items() if row["acquired"] * 100 < 98 * len(universe)))
     if not rows:
         return [], dict(audit)
     cfg = HardFilterConfig(exclude_st=False, amount_min=limits["amount"],

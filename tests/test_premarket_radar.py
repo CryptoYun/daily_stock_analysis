@@ -49,7 +49,7 @@ class RadarTests(unittest.TestCase):
         for invalid in [0, -1, float("nan"), float("inf")]:
             n, b = fixtures()
             b[DATES[4]]["A0"][1] = invalid
-            with self.assertRaisesRegex(Unavailable, "coverage_below"):
+            with self.assertRaisesRegex(Unavailable, "no_valid_prices"):
                 choose(n, b)
             n, b = fixtures(100)
             b[DATES[4]]["A0"][1] = invalid
@@ -230,12 +230,13 @@ class RadarTests(unittest.TestCase):
         recover_missing(f, names, dict(list(bars.items())[4:]), day, 19, {})
         self.assertEqual(f.get.call_count, 3)
 
-    def test_incomplete_latest_blocks(self):
+    def test_incomplete_latest_excludes_only_missing(self):
         n, b = fixtures(100)
         for i in range(3):
             b[DATES[-1]][f"A{i}"] = None
-        with self.assertRaises(Unavailable):
-            choose(n, b)
+        selected = choose(n, b)
+        self.assertTrue(selected)
+        self.assertFalse({"A0", "A1", "A2"} & {r["symbol"] for r in selected})
 
     @patch.dict(os.environ, {"RADAR_FREE_CONFIRMED": "true", "RADAR_GEMINI_KEY": "dummy",
                              "RADAR_GEMINI_MODEL": "gemini-2.5-flash"}, clear=True)
@@ -267,8 +268,7 @@ class RadarTests(unittest.TestCase):
                     self.assertIsNone(data[d]["A5"])
                     self.assertEqual(len(data[d]), 100)
                 else:
-                    with self.assertRaisesRegex(Unavailable, "coverage_below"):
-                        history(None, "us", [d], names, folder)
+                    self.assertEqual(history(None, "us", [d], names, folder)[d], missing)
 
     @patch("src.services.screening.radar.market_data.time.sleep")
     @patch("src.services.screening.radar.market_data.request")
@@ -372,20 +372,22 @@ class RadarTests(unittest.TestCase):
         gaps = {str(day): dict(halt_record=["A0", "A4", "OUT"], no_trade=["A0", "A1"])}
         rows, stats = preliminary("us", names, bars, DATES, CFG["us"], set(), gaps)
         self.assertEqual((stats["acquired_latest"], stats["valid_latest"]), (98, 96))
+        self.assertEqual(stats["warning_days"], [])
         self.assertEqual(stats["daily"][str(day)]["missing"], 2)
         self.assertTrue(rows)
         self.assertFalse({"A0", "A1", "A2", "A3", "A4"} & {r["symbol"] for r in rows})
         gaps[str(day)]["no_trade"] = ["A0"]
-        with self.assertRaisesRegex(Unavailable, "coverage_below"):
-            preliminary("us", names, bars, DATES, CFG["us"], set(), gaps)
+        rows, stats = preliminary("us", names, bars, DATES, CFG["us"], set(), gaps)
+        self.assertEqual(stats["acquired_latest"], 97)
+        self.assertEqual(stats["warning_days"], [str(day)])
+        self.assertTrue(rows)
 
-    def test_historical_gap_blocks_and_halt_excludes(self):
+    def test_historical_gap_and_halt_exclude_only_affected(self):
         names, bars = fixtures(100)
         d = DATES[2]
         for i in range(3):
             del bars[d][f"A{i}"]
-        with self.assertRaisesRegex(Unavailable, str(d)):
-            choose(names, bars)
+        self.assertTrue(choose(names, bars))
         gaps = {str(d): dict(halt_record=["A2", "A3"])}
         rows, stats = preliminary("us", names, bars, DATES, CFG["us"], set(), gaps)
         self.assertEqual(stats["daily"][str(d)]["acquired"], 98)
@@ -400,7 +402,7 @@ class RadarTests(unittest.TestCase):
         self.assertEqual(f.gaps[str(DATES[0])]["missing"], ["A"])
 
     @patch("src.services.screening.radar.market_data.tw_day")
-    def test_full_window_never_bypasses_failure(self, loader):
+    def test_full_window_retains_warning_dates(self, loader):
         names, bars = fixtures(100)
         for d in DATES[:2]:
             for k in list(names)[:3]:
@@ -408,10 +410,10 @@ class RadarTests(unittest.TestCase):
         loader.side_effect = lambda feed, d: bars[d]
         feed = Feed(time.time()+90, audit_window=True)
         feed.get = Mock(return_value=[])
-        with tempfile.TemporaryDirectory() as folder, self.assertRaises(Unavailable):
+        with tempfile.TemporaryDirectory() as folder:
             history(feed, "tw", DATES, names, folder)
         self.assertEqual(len(feed.audit["gap_checks"]), 21)
-        self.assertEqual(feed.audit["failed_days"], [str(DATES[1]), str(DATES[0])])
+        self.assertEqual(feed.audit["warning_days"], [str(DATES[1]), str(DATES[0])])
 
     def test_otc_halt_with_valid_bar_is_not_double_counted(self):
         from src.services.screening.radar.backup import check_gaps
@@ -490,8 +492,8 @@ class RadarTests(unittest.TestCase):
             for hits in (0, 20, 19):
                 f = Feed(time.time()+60, audit_window=True)
                 f.get = Mock(return_value=[])
-                with self.assertRaisesRegex(Unavailable, "coverage_below"):
-                    history(f, "tw", DATES, names, folder)
+                history(f, "tw", DATES, names, folder)
+                self.assertEqual(f.audit["warning_days"], [str(DATES[0])])
                 self.assertEqual(f.audit.get("cache_hits", 0), hits)
                 if hits == 20:
                     (Path(folder) / "tw" / f"{DATES[1]}.json.gz").write_bytes(b"invalid")
@@ -547,3 +549,10 @@ class RadarTests(unittest.TestCase):
             self.assertEqual(f.audit["alpaca"]["status"], expected)
             os.environ.update(RADAR_ALPACA_KEY_ID="fixture", RADAR_ALPACA_SECRET_KEY="fixture")
         f.get.assert_not_called()
+
+    def test_incomplete_window_has_no_eligible_symbol(self):
+        n, b = fixtures(2)
+        del b[DATES[0]]["A0"]
+        del b[DATES[1]]["A1"]
+        with self.assertRaisesRegex(Unavailable, "no_complete_history"):
+            choose(n, b)
