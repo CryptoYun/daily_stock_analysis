@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
+from .alpaca import sip_repair
 from .backup import HALTS, TW_CSV, check_gaps, halt_rss
 from .repairs import range_repair
 from .selection import Unavailable, availability, valid
@@ -333,9 +334,11 @@ def history(feed, market, dates, names, cache):
                 if valid(extra.get(ticker)):
                     bars[ticker] = extra[ticker]
         batches[d] = bars
+    sip = {}
     if market == "us" and isinstance(feed, Feed):
         if len(dates) > 1:
             range_repair(feed, names, dates, batches, MASSIVE, NY)
+            sip = sip_repair(feed, names, dates, batches, NY)
         else:
             recover_missing(feed, names, batches[dates[0]], dates[0], 0, {})
     for d in reversed(dates):
@@ -353,10 +356,18 @@ def history(feed, market, dates, names, cache):
                 json.dump(dict(day=str(d), market=market, bars=clean, format=3, partial=partial, fetched=fetched[d],
                                **evidence), stream, allow_nan=False)
             tmp.replace(path)
+        bars.update(sip.get(d, {}))
         details = {}
         if isinstance(feed, Feed):
             check_gaps(feed, market, d, names, bars, result.get(dates[-1], {}), dates.index(d))
             details = feed.gaps[str(d)]
+            if market == "us" and "alpaca" in feed.audit:
+                check = feed.audit["gap_checks"][-1]
+                check["alpaca_filled"] = len(sip.get(d, {}))
+                check["recovered"] += check["alpaca_filled"]
+                details["recovered"].extend(sorted(sip.get(d, {})))
+                if feed.audit["alpaca"]["status"] not in ("ok", "not_needed", "unconfigured"):
+                    check["unavailable"].append("alpaca")
         stats, _ = availability(names, bars, details)
         if isinstance(feed, Feed):
             feed.audit.update(last_checked=str(d), acquired_on_check=stats["acquired"], directory_size=len(names))

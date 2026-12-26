@@ -22,6 +22,8 @@ GitHub Environment 名稱為 premarket-radar，建議只允許受保護的 main 
 
 | 參數 | 位置及用途 |
 |---|---|
+| RADAR_ALPACA_KEY_ID | 選用，美股歷史行情專用 Paper 環境 Secret，與下列密鑰成對。 |
+| RADAR_ALPACA_SECRET_KEY | 選用，僅由 main 美股掃描步驟傳入，不可使用實盤密鑰。 |
 | RADAR_MASSIVE_KEY | Secret，美股專用 Massive Stocks Basic。只用證券名錄、拆股及未調整 grouped daily。請先確認方案與行情授權。 |
 | RADAR_SEC_CONTACT | Secret，供 SEC 公平存取要求的聯絡信箱，會以 User-Agent 送至 data.sec.gov。缺少時跳過美股公告。 |
 | RADAR_BOT_TOKEN、RADAR_CHAT_ID | Secrets，專用 Telegram 機器人及私人聊天室，僅正式發送時需要。 |
@@ -70,3 +72,8 @@ GitHub Environment 名稱為 premarket-radar，建議只允許受保護的 main 
 台股每日仍不足 98% 時，依代碼與月份向 TWSE STOCK_DAY、TPEx tradingStock 查詢，最多 36 組。只採用可確認代碼、日期、股數及金額單位的回應，部分觀測的量額必須吻合。只提供張數或仟元的資料不換算為精確股數及元，缺值不推定為零。美股不合併相似代碼，不以其他股票或調整後價格代替。每日分列未回傳、無效及重複衝突筆數，衝突為無效的子集。
 
 v3 快取只保存主要來源的逐日量價及缺漏證據，不含憑證或核准結果。最新日重抓，另外最近兩個交易日最多重用 24 小時，較早資料最多 7 天；只保留 21 日視窗。失敗日可留下部分觀測，重讀仍須重新核對狀態、補查並逐日檢查，任何一天不足即不出榜。公開 fork 預設僅任務內快取，跨任務儲存仍須確認行情再散布許可並明確開啟 RADAR_ALLOW_SHARED_BARS。快取損毀、版本不符或逾期會重抓。
+
+### 美股歷史 SIP 補查
+
+兩項 Alpaca 憑證皆存在時，僅用 HTTPS GET data.alpaca.markets/v2/stocks/bars 批次查詢 Massive 未回傳的股票。使用紐約日期、1Day、sip、raw、asof=-，結束時間至少落後 15 分鐘。每批至多 100 檔，最多 12 批，每批最多 4 頁。權限不足、限流或回應異常即停止此來源，不升級方案、不改用 IEX、不使用交易端點。沒有憑證仍沿用原流程。
+不覆寫原有資料或衝突列，不把空回應或零量算作官方無成交。驗證日線後以成交量乘 VWAP 估算成交額，保持原有 98% 及 21 日要求。補入的資料僅在當次掃描使用，不寫入共用日線快取。alpaca.filled 統計補回的股票日線筆數，不代表入選檔數。刪除專用環境的兩項憑證即可停用。

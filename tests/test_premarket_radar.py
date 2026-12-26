@@ -496,3 +496,54 @@ class RadarTests(unittest.TestCase):
                 if hits == 20:
                     (Path(folder) / "tw" / f"{DATES[1]}.json.gz").write_bytes(b"invalid")
             self.assertEqual(loader.call_count, 24)
+
+    @patch.dict(os.environ, {"RADAR_ALPACA_KEY_ID": "fixture", "RADAR_ALPACA_SECRET_KEY": "fixture"})
+    @patch("src.services.screening.radar.alpaca.time.time", return_value=2000000000)
+    def test_sip_pagination_missing_only_and_market_date(self, clock):
+        from src.services.screening.radar.alpaca import sip_repair
+        from urllib.parse import parse_qs, urlsplit
+        days = [date(2025, 3, 7), date(2025, 3, 10)]
+        batches = {days[0]: {"B": None}, days[1]: {"A": [8, 1, 8, 9, None, None]}}
+        row = dict(t="2025-03-07T05:00:00Z", o=9, c=10, h=11, l=8, v=50, vw=9.5)
+        f = Feed(time.time()+300)
+        f.get = Mock(side_effect=[{"bars": {"A": [row]}, "next_page_token": "page"},
+                                  {"bars": {"B": [row, dict(row, t="2025-03-10T04:00:00Z")]}}])
+        out = sip_repair(f, {"A": "a", "B": "b"}, days, batches, NY)
+        self.assertEqual(out, {days[0]: {"A": [10, 50, 475, 11, None, None]},
+                               days[1]: {"B": [10, 50, 475, 11, None, None]}})
+        self.assertNotIn("A", batches[days[0]])
+        self.assertEqual(f.audit["alpaca"]["filled"], 2)
+        url = urlsplit(f.get.call_args.args[0])
+        self.assertEqual((url.scheme, url.netloc, url.path), ("https", "data.alpaca.markets", "/v2/stocks/bars"))
+        params = parse_qs(url.query)
+        self.assertEqual([params[k][0] for k in ("feed", "adjustment", "asof", "page_token")],
+                         ["sip", "raw", "-", "page"])
+        self.assertNotIn("fixture", url.query)
+
+    @patch.dict(os.environ, {"RADAR_ALPACA_KEY_ID": "fixture", "RADAR_ALPACA_SECRET_KEY": "fixture"})
+    def test_sip_rejects_errors_duplicates_and_zero(self):
+        from src.services.screening.radar.alpaca import sip_repair
+        day = date(2025, 3, 7)
+        row = dict(t="2025-03-07T05:00:00Z", o=9, c=10, h=11, l=8, v=50, vw=9.5)
+        for reply, state in [(Unavailable("data.alpaca.markets_403"), "403"),
+                             (Unavailable("data.alpaca.markets_429"), "429"),
+                             ({"bars": {"A": [row, row]}}, "invalid_response"),
+                             ({"bars": {"A": [dict(row, v=0)]}}, "ok"),
+                             ({"bars": {"A": [dict(row, t="2025-03-08T05:00:00Z")]}}, "invalid_response")]:
+            f = Feed(time.time()+300)
+            f.get = Mock(side_effect=[reply])
+            self.assertFalse(sip_repair(f, {"A": "a"}, [day], {day: {}}, NY))
+            self.assertEqual(f.audit["alpaca"]["status"], state)
+            self.assertEqual(f.get.call_count, 1)
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_sip_disabled_and_recent_window(self):
+        from src.services.screening.radar.alpaca import sip_repair
+        f = Feed(time.time()+300)
+        f.get = Mock()
+        d = datetime.now(NY).date()
+        for expected in ("unconfigured", "too_recent"):
+            self.assertFalse(sip_repair(f, {"A": "a"}, [d], {d: {}}, NY))
+            self.assertEqual(f.audit["alpaca"]["status"], expected)
+            os.environ.update(RADAR_ALPACA_KEY_ID="fixture", RADAR_ALPACA_SECRET_KEY="fixture")
+        f.get.assert_not_called()
