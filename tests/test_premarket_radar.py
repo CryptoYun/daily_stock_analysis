@@ -162,7 +162,7 @@ class RadarTests(unittest.TestCase):
     def test_ai_cannot_change_numbers(self):
         rows = [{"evidence": [{"title": "Fact only"}], "price": 5}]
         for title, status in [("Fake news", "invalid_response"), ("Fact only", "ok")]:
-            payload = json.dumps([dict(i=0, extract=title, risk="timing")])
+            payload = json.dumps([dict(i=0, j=int(title != "Fact only"), channel="unknown", risk="timing")])
             send = Mock(return_value={"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": payload}]}}]})
             self.assertEqual(summarize(rows, True, send)["status"], status)
             self.assertEqual(rows[0]["price"], 5)
@@ -192,6 +192,7 @@ class RadarTests(unittest.TestCase):
         self.assertIn("未設定聯絡信箱", text)
         self.assertNotIn("no_verified_catalyst", text)
         self.assertIn("前收價差 未驗證", text)
+        self.assertIn("100.00 美元（+0.00%）", text)
         self.assertEqual(result["ai"]["calls"], 0)
 
     def test_paginated_us_list(self):
@@ -244,7 +245,7 @@ class RadarTests(unittest.TestCase):
     def test_busy_retry_and_stop(self, sleep):
         rows = [{"evidence": [{"title": "Fact only"}]}]
         busy = HTTPError("mock", 503, "", {}, None)
-        payload = json.dumps([dict(i=0, extract="Fact", risk="timing")])
+        payload = json.dumps([dict(i=0, j=0, channel="unknown", risk="timing")])
         valid = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": payload}]}}]}
         send = Mock(side_effect=[busy, valid])
         self.assertEqual(summarize(rows, True, send)["status"], "ok")
@@ -562,3 +563,54 @@ class RadarTests(unittest.TestCase):
         del b[DATES[1]]["A1"]
         with self.assertRaisesRegex(Unavailable, "no_complete_history"):
             choose(n, b)
+
+    def test_differentiated_trend_and_daily_price(self):
+        n, b = fixtures()
+        scores = []
+        for last in (101, 103, 107):
+            b[DATES[-1]]["A0"][0] = last
+            b[DATES[-1]]["A0"][3] = last
+            row = choose(n, b)[0]
+            self.assertAlmostEqual(row["change_pct"], last - 100)
+            scores.append(row["trend"])
+        self.assertTrue(50 < scores[0] < scores[1] < scores[2] < 100)
+
+    def test_early_close_sip_and_wide_quotes(self):
+        from src.services.screening.radar.enrichment import quote_spread, us_quotes
+        d = date(2025, 12, 24)
+        close = calendar("us", d)[1]
+        q = dict(t="2025-12-24T17:59:59.001Z", bp=99.9, ap=100.1, bx="N", ax="Q", bs=2)
+        q["as"] = 1
+        self.assertAlmostEqual(quote_spread(q, close)[0], .2)
+        for bad in [dict(q, bp=101), dict(q, bs=0), dict(q, t="2025-12-24T18:01:00Z")]:
+            with self.assertRaises(ValueError):
+                quote_spread(bad, close)
+        f = Feed(time.time()+160)
+        f.get = Mock(side_effect=[{"quotes": {"ABC": [q]}}, {"quotes": {"DEF": [dict(q, bp=90)]}}])
+        rows = [{"symbol": "ABC"}, {"symbol": "DEF"}]
+        us_quotes(f, rows, d, .5, {"test": "dummy"}, [])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["spread_basis"], "sip_before_close")
+        self.assertIn("feed=sip", f.get.call_args.args[0])
+
+    def test_news_dates_dedup_and_sample_mentions(self):
+        from src.services.screening.radar.enrichment import add_news, ptt_counts, parse_feed
+        news = {}
+        for delta in (-80, -2, -2, 2):
+            add_news(news, "A", "Example", NOW + timedelta(hours=delta), "https://news.google.com/a", NOW)
+        add_news(news, "A", "Spoof", NOW, "https://news.google.com.evil.invalid/a", NOW)
+        self.assertEqual(len(news["A"]), 1)
+        with self.assertRaises(ValueError):
+            parse_feed("<!DOCTYPE rss><rss/>")
+        post = ("股票 1234", NOW.isoformat(), "https://www.ptt.cc/bbs/Stock/M.1.html")
+        f = Mock()
+        f.get.return_value = [post, post, ("12345", NOW.isoformat(), post[2]+"b")]
+        self.assertEqual(ptt_counts(f, [{"symbol": "1234.TW"}], {"1234.TW": "台股"}, NOW), {"1234.TW": 1})
+
+    @patch.dict(os.environ, {"RADAR_BOT_TOKEN": "123:fake", "RADAR_CHAT_ID": "123"}, clear=True)
+    def test_escape_telegram_and_link(self):
+        send = Mock(return_value={"ok": True})
+        telegram("A < B & C\nhttps://news.google.com/a", send)
+        message = send.call_args.kwargs["payload"]["text"]
+        self.assertIn("A &lt; B &amp; C", message)
+        self.assertIn("查看來源", message)

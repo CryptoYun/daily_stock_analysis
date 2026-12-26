@@ -1,4 +1,4 @@
-"""Only timestamped exchange disclosures and SEC filings count as catalysts."""
+"""Official disclosures and bounded public social samples."""
 import re
 import time
 from datetime import datetime, timedelta
@@ -39,7 +39,7 @@ def collect(feed, market, rows, ciks, now, contact):
                         continue
                     clock = datetime.strptime(str(item["發言時間"]).zfill(6), "%H%M%S").time()
                     stamp = datetime.combine(roc(item["發言日期"]), clock, now.tzinfo)
-                    add(symbol, stamp, item["主旨"], url)
+                    add(symbol, stamp, item["主旨"], "https://mops.twse.com.tw/mops/#/web/t05st01")
             except (Unavailable, KeyError, TypeError, ValueError, AttributeError):
                 issues.append(board + "_disclosures_incomplete")
     else:
@@ -70,9 +70,13 @@ def collect(feed, market, rows, ciks, now, contact):
                     break
         if feed.deadline - time.time() > 30:
             try:
-                result = feed.get("https://apewisdom.io/api/v1.0/filter/all-stocks/page/1")
-                mentions = {r["ticker"]: int(r["mentions"]) for r in result["results"]
-                            if r["ticker"] in wanted and int(r["mentions"]) >= 0}
+                for page in range(1, 6):
+                    result = feed.get(f"https://apewisdom.io/api/v1.0/filter/all-stocks/page/{page}")
+                    for r in result["results"]:
+                        if r["ticker"] in wanted and str(r["mentions"]).isdecimal():
+                            mentions.setdefault(r["ticker"], int(r["mentions"]))
+                    if page >= int(result.get("pages", 1)) or feed.deadline - time.time() < 100:
+                        break
                 issues.append("social_page1_time_unverified")
             except (Unavailable, KeyError, ValueError, TypeError):
                 issues.append("social_unavailable")
