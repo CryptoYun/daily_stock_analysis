@@ -1,4 +1,4 @@
-name: Radar free source check
+name: Radar availability check
 on:
   push:
     branches: [main]
@@ -8,8 +8,8 @@ permissions:
 jobs:
   acceptance:
     if: >-
-      github.ref == 'refs/heads/main' && github.event.before == '234ef95d344527f539e3e9509be51e12bf0c2a70' &&
-      startsWith(github.event.head_commit.message, 'Run authorized free-source radar check 234ef95') &&
+      github.ref == 'refs/heads/main' && github.event.before == 'f0299c0e0f7607ee5971aeca6024a1cf37b2319d' &&
+      startsWith(github.event.head_commit.message, 'Verify full-market availability f0299c0') &&
       github.run_attempt == 1
     environment: premarket-radar
     runs-on: ubuntu-latest
@@ -46,12 +46,18 @@ jobs:
           ok = True
           for market in (os.environ['MARKET'],):
               start = time.time()
-              feed = Feed(end)
+              feed = Feed(end, audit_window=True)
               report = None
+              now = datetime.now(ZoneInfo(MARKET_TIMEZONE[market]))
+              from datetime import timedelta
+              from scripts.premarket_radar import calendar
+              session = next(now.date() + timedelta(days=i) for i in range(9)
+                             if calendar(market, now.date() + timedelta(days=i)))
+              print("Window", market, now.date(), session, calendar(market, session)[2][-1])
               try:
                   with tempfile.TemporaryDirectory() as d:
-                      report = scan(market, datetime.now(ZoneInfo(MARKET_TIMEZONE[market])),
-                                    feed, d, ai=market == 'tw')
+                      report = scan(market, now,
+                                    feed, d, ai=market == 'tw', session=session)
                   if not report:
                       raise Unavailable('closed')
                   body = render(report)
@@ -61,12 +67,14 @@ jobs:
                   print(market, 'blocked', reason)
                   body = ('台股' if market == 'tw' else '美股') + '｜資料未通過檢查，不提供名單。'
                   if reason.startswith('coverage_below_98pct_'):
-                      body += f"\n{reason[-10:]} 名錄匹配 {feed.audit['matched_on_check']:,}／{feed.audit['directory_size']:,}，未達 98%。"
-                  elif reason == 'insufficient_valid_latest':
-                      body += f"\n最新有效行情 {feed.audit['latest_valid']:,}／{feed.audit['directory_size']:,}，未達 98%。"
+                      failed = feed.audit['failed_days']
+                      checks = [x for x in feed.audit['gap_checks'] if x['day'] in failed]
+                      worst = min(checks, key=lambda x: x['acquired'])
+                      body += f"\n{len(checks)} 日低於 98%，最低 {worst['day']} 取得 {worst['acquired']:,}／{worst['universe']:,}"
+                      body += '\n' + gap_text({'gap_checks': [worst]})
                   elif reason.startswith('www.tpex.org.tw'):
                       body += '\n櫃買中心行情暫時無法取得。'
-                  if feed.audit.get("gap_checks"):
+                  if feed.audit.get("gap_checks") and not reason.startswith("coverage_below"):
                       body += '\n' + gap_text(feed.audit)
                   ok = False
               if market == 'tw':
@@ -77,10 +85,19 @@ jobs:
                       body += '\n獨立摘要連線測試' + ('成功' if ai['status'] == 'ok' else '未通過')
                   print('Gemini', ai)
                   ok = ok and ai['status'] == 'ok'
-              print(market, feed.audit, feed.calls, round(time.time() - start, 1))
+              summary = f"{market} · {len(feed.audit.get('gap_checks', []))} days · {feed.calls} · {time.time()-start:.1f}s"
+              print(summary)
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as stream:
+                  print(summary, file=stream)
+                  for item in feed.audit.get('gap_checks', []):
+                      print(item, file=stream)
+                  if market == 'tw':
+                      print(ai, file=stream)
               try:
-                  telegram('【手動測試｜非正式盤前報告】\n' + body)
+                  telegram('【資料取得率測試｜非正式報告】\n' + body)
                   print(market, 'Telegram accepted')
+                  with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as stream:
+                      print('Telegram accepted', file=stream)
               except Exception:
                   print(market, 'Telegram failed')
                   ok = False

@@ -49,7 +49,11 @@ class RadarTests(unittest.TestCase):
         for invalid in [0, -1, float("nan"), float("inf")]:
             n, b = fixtures()
             b[DATES[4]]["A0"][1] = invalid
-            self.assertEqual(choose(n, b), [])
+            with self.assertRaisesRegex(Unavailable, "coverage_below"):
+                choose(n, b)
+            n, b = fixtures(100)
+            b[DATES[4]]["A0"][1] = invalid
+            self.assertNotIn("A0", [r["symbol"] for r in choose(n, b)])
         n, b = fixtures(100)
         del b[DATES[1]]["A0"]
         self.assertNotIn("A0", [r["symbol"] for r in choose(n, b)])
@@ -312,7 +316,7 @@ class RadarTests(unittest.TestCase):
         d = DATES[-1]
         names = {f"{i}.TW": "company" for i in range(1000, 1006)}
         feed.get = Mock(side_effect=[
-            [{"Code": "1000", "TradingHaltDate": "1151221"}], [],
+            [{"Code": "1000", "TradingHaltDate": "1151221"}], [], [],
             [{"日期": "1151221", "證券代號": "1003", "收盤價": "9", "成交股數": "20",
               "成交金額": "180", "最高價": "10"}]])
         bars = {"1001.TW": None, "1002.TW": None, "1004.TW": [10, 3, 30, 11, 9, 10]}
@@ -359,6 +363,70 @@ class RadarTests(unittest.TestCase):
         q["volume"] = [124]
         with self.assertRaises(ValueError):
             us_quote(f, "ABC", DATES[-1])
+
+    def test_acquisition_not_tradability(self):
+        names, bars = fixtures(100)
+        day = DATES[-1]
+        for i in range(4):
+            bars[day][f"A{i}"] = None
+        gaps = {str(day): dict(halt_record=["A0", "A4", "OUT"], no_trade=["A0", "A1"])}
+        rows, stats = preliminary("us", names, bars, DATES, CFG["us"], set(), gaps)
+        self.assertEqual((stats["acquired_latest"], stats["valid_latest"]), (98, 96))
+        self.assertEqual(stats["daily"][str(day)]["missing"], 2)
+        self.assertTrue(rows)
+        self.assertFalse({"A0", "A1", "A2", "A3", "A4"} & {r["symbol"] for r in rows})
+        gaps[str(day)]["no_trade"] = ["A0"]
+        with self.assertRaisesRegex(Unavailable, "coverage_below"):
+            preliminary("us", names, bars, DATES, CFG["us"], set(), gaps)
+
+    def test_historical_gap_blocks_and_halt_excludes(self):
+        names, bars = fixtures(100)
+        d = DATES[2]
+        for i in range(3):
+            del bars[d][f"A{i}"]
+        with self.assertRaisesRegex(Unavailable, str(d)):
+            choose(names, bars)
+        gaps = {str(d): dict(halt_record=["A2", "A3"])}
+        rows, stats = preliminary("us", names, bars, DATES, CFG["us"], set(), gaps)
+        self.assertEqual(stats["daily"][str(d)]["acquired"], 98)
+        self.assertFalse({"A0", "A1", "A2", "A3"} & {r["symbol"] for r in rows})
+
+    def test_vendor_zero_is_not_official(self):
+        from src.services.screening.radar.backup import check_gaps
+        f = Feed(time.time()+80)
+        f.get = Mock(return_value=[])
+        f.mark(DATES[0], "A", [None, 0, 0, None], False)
+        check_gaps(f, "us", DATES[0], {"A": "name"}, {"A": None}, {}, 20)
+        self.assertEqual(f.gaps[str(DATES[0])]["missing"], ["A"])
+
+    @patch("src.services.screening.radar.market_data.tw_day")
+    def test_full_window_never_bypasses_failure(self, loader):
+        names, bars = fixtures(100)
+        for d in DATES[:2]:
+            for k in list(names)[:3]:
+                bars[d][k] = None
+        loader.side_effect = lambda feed, d: bars[d]
+        feed = Feed(time.time()+90, audit_window=True)
+        feed.get = Mock(return_value=[])
+        with tempfile.TemporaryDirectory() as folder, self.assertRaises(Unavailable):
+            history(feed, "tw", DATES, names, folder)
+        self.assertEqual(len(feed.audit["gap_checks"]), 21)
+        self.assertEqual(feed.audit["failed_days"], [str(DATES[1]), str(DATES[0])])
+
+    def test_otc_halt_with_valid_bar_is_not_double_counted(self):
+        from src.services.screening.radar.backup import check_gaps
+        from src.services.screening.radar.selection import availability
+        feed = Feed(time.time()+100)
+        feed.get = Mock(side_effect=[[], [], [
+            {"SecuritiesCompanyCode": "1234", "DateOfSuspendedTrading": "1151221"},
+            {"SecuritiesCompanyCode": "4321", "DateOfSuspendedTrading": "1151218"}]])
+        d = DATES[-1]
+        names = {"1234.TWO": "a", "4321.TWO": "b"}
+        bars = {k: [3, 40, 120, 4, None, None] for k in names}
+        check_gaps(feed, "tw", d, names, bars, {}, 20)
+        stats, inactive = availability(names, bars, feed.gaps[str(d)])
+        self.assertEqual(stats["acquired"], 2)
+        self.assertEqual(inactive, {"1234.TWO"})
 
     def test_no_schedule(self):
         wf = CONFIG.parents[1] / ".github/workflows/01-premarket-radar.yml"
