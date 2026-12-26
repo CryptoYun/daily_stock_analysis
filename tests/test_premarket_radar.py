@@ -430,16 +430,22 @@ class RadarTests(unittest.TestCase):
         self.assertEqual(stats["acquired"], 2)
         self.assertEqual(inactive, {"1234.TWO"})
 
-    def test_no_schedule(self):
+    def test_live_schedule_and_manual_preview(self):
         wf = CONFIG.parents[1] / ".github/workflows/01-premarket-radar.yml"
         text = wf.read_text(encoding="utf8")
         spec = yaml.load(text, Loader=yaml.BaseLoader)
         self.assertIn("workflow_dispatch", spec["on"])
         self.assertEqual(spec["on"]["workflow_dispatch"]["inputs"]["deliver"]["default"], "false")
         self.assertEqual(spec["permissions"], {"contents": "read"})
-        live = yaml.load(text.replace("  # schedule:", "  schedule:").replace("  #   - cron:", "    - cron:")
-                         .replace("  #     timezone:", "      timezone:"), Loader=yaml.BaseLoader)
-        self.assertEqual([s["timezone"] for s in live["on"]["schedule"]], ["Asia/Taipei", "America/New_York"])
+        self.assertEqual(spec["on"]["schedule"], [
+            {"cron": "30 8 * * 1-5", "timezone": "Asia/Taipei"},
+            {"cron": "0 9 * * 1-5", "timezone": "America/New_York"},
+        ])
+        self.assertEqual(set(spec["on"]), {"schedule", "workflow_dispatch"})
+        self.assertIn("github.event.schedule == '30 8 * * 1-5' && 'tw' || 'us'", spec["env"]["MARKET"])
+        self.assertIn("github.event_name == 'schedule' || inputs.deliver", spec["env"]["LIVE"])
+        self.assertEqual(spec["jobs"]["scan"]["environment"], "premarket-radar")
+        self.assertEqual(spec["jobs"]["scan"]["if"], "github.ref == 'refs/heads/main'")
         self.assertNotIn("STOCK_LIST", text)
 
     def test_official_month_strict_units_and_dates(self):
