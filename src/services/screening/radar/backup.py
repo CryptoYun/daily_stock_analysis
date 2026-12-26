@@ -183,10 +183,18 @@ def check_gaps(feed, market, day, names, bars, latest, remaining):
             if valid(b):
                 bars[k] = b
                 filled.add(k)
+    if market == "tw":
+        from .repairs import tw_repair
+        needed = len(missing - halts - zeros - filled) - len(names) // 50
+        more, inactive = tw_repair(feed, day, targets - filled - zeros, bars, remaining, needed, failures)
+        filled.update(more)
+        zeros.update(inactive)
     unresolved = missing - filled - halts
     stats = dict(day=str(day), recovered=len(filled), halt_record=len(halts),
                  no_trade=len(zeros & unresolved), missing_price=len(partial & unresolved - zeros),
                  other_missing=len(unresolved - zeros - partial), unavailable=sorted(failures))
+    stats.update(absent=len(names.keys() - bars.keys()), invalid=len(missing - filled - (names.keys() - bars.keys())),
+                 conflicts=len(conflicts))
     audit.setdefault("gap_checks", []).append(stats)
     feed.gaps[str(day)] = dict(recovered=sorted(filled), halt_record=sorted(halts),
                                no_trade=sorted(zeros & unresolved), missing_price=sorted(partial & unresolved - zeros),
