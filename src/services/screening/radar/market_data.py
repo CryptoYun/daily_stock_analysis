@@ -14,7 +14,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from zoneinfo import ZoneInfo
 
 from .backup import HALTS, TW_CSV, check_gaps, halt_rss
-from .selection import Unavailable, availability
+from .repairs import range_repair
+from .selection import Unavailable, availability, valid
 
 TW = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
 OTC = "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes"
@@ -286,33 +287,72 @@ def history(feed, market, dates, names, cache):
         feed.latest_day = dates[-1]
     folder = Path(cache) / market
     folder.mkdir(parents=True, exist_ok=True)
-    result = {}
-    failed = []
+    result, batches, failed, fetched = {}, {}, [], {}
+    for old in folder.glob("????-??-??.json.gz"):
+        if old.name[:10] < str(dates[0]):
+            old.unlink()
     for d in reversed(dates):
         path = folder / f"{d}.json.gz"
-        bars = {}
         if d != dates[-1] and path.is_file():
             try:
                 with gzip.open(path, "rt", encoding="utf8") as stream:
-                    entry = json.load(stream)
-                if entry["day"] == str(d) and entry["market"] == market and entry.get("format") == 2:
-                    bars = entry["bars"]
-                    if isinstance(feed, Feed):
-                        for field in ("zero", "unpriced", "conflicts"):
-                            getattr(feed, field)[d] = set(entry[field])
-            except (OSError, EOFError, ValueError, KeyError, TypeError):
-                pass
-        fresh = not bars
-        if fresh:
-            bars = (tw_day if market == "tw" else us_day)(feed, d)
-            if market == "us" and len(names.keys() & bars.keys()) < len(names)*.98:
-                # A second bulk response can only supply missing exchange-listed symbols.
-                extra = us_day(feed, d, expanded=True)
-                for ticker in names.keys() - bars.keys():
-                    if extra.get(ticker) and all(v > 0 for v in extra[ticker][:4]):
-                        bars[ticker] = extra[ticker]
+                    entry = json.loads(stream.read(8 << 20))
+                bars = entry["bars"]
+                if (entry["day"] != str(d) or entry["market"] != market or entry.get("format") != 3
+                        or not isinstance(bars, dict) or not bars
+                        or any(b is not None and (not isinstance(b, list) or not valid(b)) for b in bars.values())):
+                    raise ValueError
+                age = time.time() - float(entry["fetched"])
+                if not 0 <= age <= (86400 if d in dates[-3:] else 7 * 86400):
+                    raise ValueError
+                fetched[d] = entry["fetched"]
+                evidence = {k: set(entry[k]) for k in ("zero", "unpriced", "conflicts")}
+                partial = entry["partial"]
+                if not isinstance(partial, dict):
+                    raise ValueError
                 if isinstance(feed, Feed):
-                    recover_missing(feed, names, bars, d, dates.index(d), result.get(dates[-1], {}))
+                    for k, values in evidence.items():
+                        getattr(feed, k)[d] = values
+                    feed.partial_values.update({(d, k): v for k, v in partial.items()})
+                    feed.audit["cache_hits"] = feed.audit.get("cache_hits", 0) + 1
+                batches[d] = bars
+                continue
+            except (OSError, EOFError, ValueError, KeyError, TypeError, OverflowError):
+                pass
+        fetched[d] = time.time()
+        bars = (tw_day if market == "tw" else us_day)(feed, d)
+        if market == "us" and len(names.keys() & bars.keys()) * 100 < len(names) * 98:
+            try:
+                extra = us_day(feed, d, expanded=True)
+            except Unavailable:
+                if not isinstance(feed, Feed):
+                    raise
+                feed.audit.setdefault("missing_expanded", []).append(str(d))
+                extra = {}
+            for ticker in names.keys() - bars.keys():
+                if valid(extra.get(ticker)):
+                    bars[ticker] = extra[ticker]
+        batches[d] = bars
+    if market == "us" and isinstance(feed, Feed):
+        if len(dates) > 1:
+            range_repair(feed, names, dates, batches, MASSIVE, NY)
+        else:
+            recover_missing(feed, names, batches[dates[0]], dates[0], 0, {})
+    for d in reversed(dates):
+        bars = batches[d]
+        path = folder / f"{d}.json.gz"
+        # Persist only primary observations. Recompute status and coverage on every read.
+        evidence = {k: sorted(getattr(feed, k).get(d, set())) if isinstance(feed, Feed) else []
+                    for k in ("zero", "unpriced", "conflicts")}
+        partial = {k: feed.partial_values[d, k] for k in evidence["unpriced"]
+                   if (d, k) in feed.partial_values}
+        clean = {k: b if valid(b) else None for k, b in bars.items()}
+        if clean and not (isinstance(feed, Feed) and d == dates[-1] and feed.audit.get("board_outage")):
+            tmp = path.with_suffix(".tmp")
+            with gzip.open(tmp, "wt", encoding="utf8", compresslevel=3) as stream:
+                json.dump(dict(day=str(d), market=market, bars=clean, format=3, partial=partial, fetched=fetched[d],
+                               **evidence), stream, allow_nan=False)
+            tmp.replace(path)
         details = {}
         if isinstance(feed, Feed):
             check_gaps(feed, market, d, names, bars, result.get(dates[-1], {}), dates.index(d))
@@ -321,24 +361,14 @@ def history(feed, market, dates, names, cache):
         if isinstance(feed, Feed):
             feed.audit.update(last_checked=str(d), acquired_on_check=stats["acquired"], directory_size=len(names))
             feed.audit["gap_checks"][-1].update(stats)
-            print("Coverage", market, d, stats, flush=True)
+            print("Coverage", market, d, stats, feed.audit["gap_checks"][-1], flush=True)
         if not names or stats["acquired"] * 100 < len(names) * 98:
             if not isinstance(feed, Feed) or not feed.audit_window:
                 raise Unavailable("coverage_below_98pct_" + str(d))
             failed.append(str(d))
             continue
-        if fresh and not details.get("recovered"):
-            evidence = {k: sorted(getattr(feed, k).get(d, set())) if isinstance(feed, Feed) else []
-                        for k in ("zero", "unpriced", "conflicts")}
-            tmp = path.with_suffix(".tmp")
-            with gzip.open(tmp, "wt", encoding="utf8") as stream:
-                json.dump(dict(day=str(d), market=market, bars=bars, format=2, **evidence), stream, allow_nan=False)
-            tmp.replace(path)
         result[d] = bars
     if failed:
         feed.audit["failed_days"] = failed
         raise Unavailable("coverage_below_98pct_" + failed[0])
-    for old in folder.glob("????-??-??.json.gz"):
-        if old.name[:10] < str(dates[0]):
-            old.unlink()
     return result

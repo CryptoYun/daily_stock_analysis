@@ -50,13 +50,14 @@ jobs:
         with:
           path: .radar/${{ env.MARKET }}/*.sent
           key: radar-sent-v1-${{ env.MARKET }}-${{ steps.day.outputs.date }}
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: bars
         if: vars.RADAR_ALLOW_SHARED_BARS == 'true' && steps.receipt.outputs.cache-hit != 'true'
         with:
           path: .radar/bars/${{ env.MARKET }}
-          key: radar-bars-v1-${{ env.MARKET }}-${{ steps.day.outputs.date }}
+          key: radar-bars-v3-${{ env.MARKET }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            radar-bars-v1-${{ env.MARKET }}-
+            radar-bars-v3-${{ env.MARKET }}-
       - name: Install only the radar runtime
         if: steps.receipt.outputs.cache-hit != 'true'
         run: |
@@ -75,6 +76,11 @@ jobs:
           args=(--market "$MARKET")
           if [[ "$LIVE" == true ]]; then args+=(--send); fi
           python -m scripts.premarket_radar "${args[@]}"
+      - uses: actions/cache/save@v4
+        if: always() && !cancelled() && steps.bars.outcome == 'success' && vars.RADAR_ALLOW_SHARED_BARS == 'true' && hashFiles('.radar/bars/*/*.json.gz') != ''
+        with:
+          path: .radar/bars/${{ env.MARKET }}
+          key: ${{ steps.bars.outputs.cache-primary-key }}
       - uses: actions/cache/save@v4
         if: env.LIVE == 'true' && steps.receipt.outputs.cache-hit != 'true' && hashFiles('.radar/*/*.sent') != ''
         with:

@@ -439,3 +439,60 @@ class RadarTests(unittest.TestCase):
                          .replace("  #     timezone:", "      timezone:"), Loader=yaml.BaseLoader)
         self.assertEqual([s["timezone"] for s in live["on"]["schedule"]], ["Asia/Taipei", "America/New_York"])
         self.assertNotIn("STOCK_LIST", text)
+
+    def test_official_month_strict_units_and_dates(self):
+        from src.services.screening.radar.repairs import monthly
+        f = Feed(time.time()+900)
+        report = dict(title="1234 公司", fields=["日期", "成交股數", "成交金額", "收盤價", "最高價"],
+                      data=[["115/12/21", "1,000", "10,000", "10", "11"],
+                            ["115/12/18", "0", "0", "--", "--"]])
+        f.get = Mock(return_value=report)
+        self.assertEqual(monthly(f, "1234.TW", DATES[-1])[DATES[-1]][:4], [10, 1000, 10000, 11])
+        with self.assertRaises(ValueError):
+            monthly(f, "1235.TW", DATES[-1])
+        report["fields"][1] = "成交張數"
+        with self.assertRaises(ValueError):
+            monthly(f, "1234.TWO", DATES[-1])
+
+    def test_partial_repair_requires_exact_match(self):
+        from src.services.screening.radar.repairs import tw_repair
+        d, s = DATES[-1], "1234.TW"
+        f = Feed(time.time()+900)
+        f.months = {(s, d.year, d.month): {d: [10, 20, 200, 11, None, None]}}
+        bars = {s: None}
+        f.partial_values[d, s] = [20, 201]
+        self.assertEqual(tw_repair(f, d, {s}, bars, 0, 1, set())[0], set())
+        f.partial_values[d, s] = [20, 200]
+        self.assertEqual(tw_repair(f, d, {s}, bars, 0, 1, set())[0], {s})
+
+    def test_range_repair_rejects_adjustments_and_duplicates(self):
+        from src.services.screening.radar.repairs import range_repair
+        f = Feed(time.time()+900)
+        days = DATES[-2:]
+        batches = {d: {} for d in days}
+        rows = [dict(t=int(datetime.combine(d, NOW.time(), NY).timestamp()*1000),
+                     c=10, h=11, v=20, vw=10) for d in days]
+        payload = dict(status="OK", ticker="ABC", adjusted=True, results=rows)
+        f.get = Mock(return_value=payload)
+        for adj, values, expected in [(True, rows, 0), (False, rows*2, 0), (False, rows, 2)]:
+            payload.update(adjusted=adj, results=values)
+            range_repair(f, {"ABC": "Example"}, days, batches, "https://api.massive.com", NY)
+            self.assertEqual(f.audit["range_filled"], expected)
+        self.assertEqual(batches[days[0]]["ABC"][:4], [10, 20, 200, 11])
+
+    def test_failed_window_cache_never_implies_approval(self):
+        from pathlib import Path
+        names, bars = fixtures(100)
+        for s in list(names)[:3]:
+            bars[DATES[0]][s] = None
+        with tempfile.TemporaryDirectory() as folder, patch(
+                "src.services.screening.radar.market_data.tw_day", side_effect=lambda f, d: bars[d]) as loader:
+            for hits in (0, 20, 19):
+                f = Feed(time.time()+60, audit_window=True)
+                f.get = Mock(return_value=[])
+                with self.assertRaisesRegex(Unavailable, "coverage_below"):
+                    history(f, "tw", DATES, names, folder)
+                self.assertEqual(f.audit.get("cache_hits", 0), hits)
+                if hits == 20:
+                    (Path(folder) / "tw" / f"{DATES[1]}.json.gz").write_bytes(b"invalid")
+            self.assertEqual(loader.call_count, 24)
