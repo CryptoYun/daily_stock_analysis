@@ -1,16 +1,10 @@
 name: Radar availability check
-on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/radar-recheck-1222.yml']
+on: workflow_dispatch
 permissions:
   contents: read
 jobs:
   acceptance:
-    if: >-
-      github.ref == 'refs/heads/main' && github.event.before == 'f0299c0e0f7607ee5971aeca6024a1cf37b2319d' &&
-      startsWith(github.event.head_commit.message, 'Verify full-market availability f0299c0') &&
-      github.run_attempt == 1
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
     environment: premarket-radar
     runs-on: ubuntu-latest
     strategy:
