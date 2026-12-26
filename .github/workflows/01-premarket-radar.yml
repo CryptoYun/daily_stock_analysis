@@ -66,6 +66,8 @@ jobs:
         if: steps.receipt.outputs.cache-hit != 'true'
         env:
           RADAR_MASSIVE_KEY: ${{ env.MARKET == 'us' && secrets.RADAR_MASSIVE_KEY || '' }}
+          RADAR_ALPACA_KEY_ID: ${{ env.MARKET == 'us' && secrets.RADAR_ALPACA_KEY_ID || '' }}
+          RADAR_ALPACA_SECRET_KEY: ${{ env.MARKET == 'us' && secrets.RADAR_ALPACA_SECRET_KEY || '' }}
           RADAR_SEC_CONTACT: ${{ env.MARKET == 'us' && secrets.RADAR_SEC_CONTACT || '' }}
           RADAR_FREE_CONFIRMED: ${{ vars.RADAR_FREE_CONFIRMED }}
           RADAR_GEMINI_MODEL: ${{ vars.RADAR_GEMINI_MODEL }}
