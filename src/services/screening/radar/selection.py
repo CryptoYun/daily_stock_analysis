@@ -28,27 +28,45 @@ def calendar(market, day):
     return opening, closing, dates
 
 
-def preliminary(market, universe, history, dates, limits, blocked):
+def valid(bar):
+    return bool(bar and len(bar) == 6 and all(type(v) in (int, float) and isfinite(v)
+                and v > 0 for v in bar[:4]) and bar[3] >= bar[0])
+
+
+def availability(universe, bars, details):
+    """A symbol contributes once. A trading status is never a substitute bar."""
+    symbols = set(universe)
+    priced = {s for s in symbols if valid(bars.get(s))}
+    excluded = symbols & (set(details.get("halt_record", ())) | set(details.get("no_trade", ())))
+    acquired = len(priced | excluded)
+    return dict(universe=len(symbols), acquired=acquired, valid=len(priced),
+                missing=len(symbols) - acquired), excluded
+
+
+def preliminary(market, universe, history, dates, limits, blocked, gaps=None):
     if len(dates) != 21 or sorted(set(dates)) != dates or set(history) != set(dates):
         raise Unavailable("invalid_session_window")
     audit = Counter(universe=len(universe))
+    excluded = set()
+    daily = {}
     for day in dates:
-        if not universe or len(universe.keys() & history[day].keys()) < .98 * len(universe):
+        stats, inactive = availability(universe, history[day], (gaps or {}).get(str(day), {}))
+        daily[str(day)] = stats
+        excluded.update(inactive)
+        if not universe or stats["acquired"] * 100 < 98 * len(universe):
             raise Unavailable("coverage_below_98pct_" + str(day))
-    audit["matched"] = len(universe.keys() & history[dates[-1]].keys())
-    current = history[dates[-1]]
-    audit["valid_latest"] = sum(bool(current.get(s)) and all(isfinite(v) and v > 0 for v in current[s][:4])
-                                and current[s][3] >= current[s][0] for s in universe)
-    if audit["valid_latest"] < .98 * len(universe):
-        raise Unavailable("insufficient_valid_latest")
+    audit.update({"matched": len(universe.keys() & history[dates[-1]].keys()),
+                  "valid_latest": stats["valid"], "acquired_latest": stats["acquired"],
+                  "inactive": len(excluded)})
     rows = []
     for symbol in sorted(universe):
+        if symbol in excluded:
+            continue
         if symbol in blocked:
             audit["corporate_action"] += 1
             continue
         bars = [history[d].get(symbol) for d in dates]
-        if not all(bars) or any(not all(isfinite(x) and x > 0 for x in b[:4])
-                                or b[3] < b[0] for b in bars):
+        if not all(valid(b) for b in bars):
             audit["invalid_history"] += 1
             continue
         closes = [b[0] for b in bars]
@@ -86,6 +104,7 @@ def preliminary(market, universe, history, dates, limits, blocked):
                          spread_pct=spread, spread_basis="previous_close" if spread is not None else None,
                          risk_flags=["extreme_volume"] if rvol >= 8 else [],
                          base=.30*trend + .15*min(100, 25*rvol) + .15*liquidity))
+    audit = dict(audit, daily=daily)
     if not rows:
         return [], dict(audit)
     cfg = HardFilterConfig(exclude_st=False, amount_min=limits["amount"],

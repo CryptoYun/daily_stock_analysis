@@ -74,6 +74,7 @@ def summarize(rows, enabled, send=request, *, deadline=None):
 
 
 LABELS = {
+    "history_gaps": "部分行情缺漏，相關股票已排除",
     "no_verified_catalyst": "未核實催化事件", "extreme_volume": "成交量極端放大",
     "spread_unverified": "價差未驗證", "social_spike": "社群熱度異常",
     "no_verified_bid_ask": "缺買賣報價，全部僅供觀察", "social_unavailable": "社群資料缺漏",
@@ -89,10 +90,10 @@ LABELS = {
 
 def gap_text(stats):
     lines = []
-    for entry in stats.get("gap_checks", []):
+    for entry in stats.get("gap_checks", [])[:1]:
         lines.append(f'{entry["day"]}｜補回 {entry["recovered"]} · 有停牌紀錄 {entry["halt_record"]} · '
                      f'零成交 {entry["no_trade"]} · 有量缺價 {entry["missing_price"]} · '
-                     f'其他缺漏 {entry["missing"]}')
+                     f'其他缺漏 {entry["other_missing"]}')
         if entry["unavailable"]:
             lines.append("部分備援未取得或未通過核對，未推定為零成交。")
     return "\n".join(lines)
@@ -104,7 +105,8 @@ def render(report):
     market, unit = ("台股", "新台幣") if tw else ("美股", "美元估算")
     picks, watch = report["candidates"], report["watch"]
     lines = [f'🔎 {market}盤前雷達｜{report["session_date"]}',
-             f'日線截至 {report["data_as_of"]}　名錄匹配 {stats["matched"]:,}／{stats["universe"]:,}',
+             f'日線截至 {report["data_as_of"]}　資料取得 {stats["acquired_latest"]:,}／{stats["universe"]:,}（{stats["acquired_latest"]/stats["universe"]:.2%}）',
+             f'有效行情 {stats["valid_latest"]:,}（{stats["valid_latest"]/stats["universe"]:.2%}）　21 日最低取得率 {min(x["acquired"] for x in stats["daily"].values())/stats["universe"]:.2%}',
              f'正式 {len(picks)} 檔　觀察 {len(watch)} 檔　AI 摘要{LABELS.get(report["ai"]["status"], "未確認")}']
     if stats.get("gap_checks"):
         lines.append(gap_text(stats))

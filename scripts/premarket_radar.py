@@ -19,8 +19,8 @@ from src.services.screening.radar.selection import Unavailable, calendar, prelim
 CONFIG = Path(__file__).resolve().parents[1] / "config/premarket_radar.yaml"
 
 
-def scan(market, now, feed, cache, ai=False):
-    schedule = calendar(market, now.date())
+def scan(market, now, feed, cache, ai=False, *, session=None):
+    schedule = calendar(market, session or now.date())
     if schedule is None:
         return None
     opening, closing, dates = schedule
@@ -30,13 +30,16 @@ def scan(market, now, feed, cache, ai=False):
     else:
         names, ciks, blocked = us_list(feed, dates, now.date())
     bars = history(feed, market, dates, names, cache)
-    rows, audit = preliminary(market, names, bars, dates, limits, blocked)
+    gaps = feed.gaps if isinstance(feed, Feed) else {}
+    rows, audit = preliminary(market, names, bars, dates, limits, blocked, gaps)
     if isinstance(feed, Feed):
         audit.update(feed.audit)
     events, social, issues = collect(feed, market, rows, ciks, now, os.getenv("RADAR_SEC_CONTACT", ""))
     picks, watch = rank(rows, events, social, now)
     for row in picks + watch:
         row["name"] = names[row["symbol"]]
+    if any(row["missing"] for row in audit["daily"].values()):
+        issues.append("history_gaps")
     if market == "us":
         issues.append("no_verified_bid_ask")
     else:
@@ -46,7 +49,7 @@ def scan(market, now, feed, cache, ai=False):
         issues.append("ai_time_budget")
         ai = False
     result = summarize(picks + watch, ai, deadline=feed.deadline)
-    return dict(schema_version="1.0", market=market.upper(), session_date=str(now.date()),
+    return dict(schema_version="1.0", market=market.upper(), session_date=str(session or now.date()),
                 data_as_of=str(dates[-1]), cutoff=now.isoformat(), session_open=opening,
                 session_close=closing, history_sessions=dates, status="partial" if issues else "ok",
                 gap_details=feed.gaps if isinstance(feed, Feed) else {},
