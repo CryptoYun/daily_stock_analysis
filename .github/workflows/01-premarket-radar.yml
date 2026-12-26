@@ -10,12 +10,11 @@ on:
         type: boolean
         description: Send live Telegram report in the premarket window
         default: false
-  # SCHEDULE_DISABLED: uncomment the following five lines only after live approval.
-  # schedule:
-  #   - cron: '30 8 * * 1-5'
-  #     timezone: 'Asia/Taipei'
-  #   - cron: '0 9 * * 1-5'
-  #     timezone: 'America/New_York'
+  schedule:
+    - cron: '30 8 * * 1-5'
+      timezone: 'Asia/Taipei'
+    - cron: '0 9 * * 1-5'
+      timezone: 'America/New_York'
 
 permissions:
   contents: read
