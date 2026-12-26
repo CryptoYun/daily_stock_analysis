@@ -413,6 +413,21 @@ class RadarTests(unittest.TestCase):
         self.assertEqual(len(feed.audit["gap_checks"]), 21)
         self.assertEqual(feed.audit["failed_days"], [str(DATES[1]), str(DATES[0])])
 
+    def test_otc_halt_with_valid_bar_is_not_double_counted(self):
+        from src.services.screening.radar.backup import check_gaps
+        from src.services.screening.radar.selection import availability
+        feed = Feed(time.time()+100)
+        feed.get = Mock(side_effect=[[], [], [
+            {"SecuritiesCompanyCode": "1234", "DateOfSuspendedTrading": "1151221"},
+            {"SecuritiesCompanyCode": "4321", "DateOfSuspendedTrading": "1151218"}]])
+        d = DATES[-1]
+        names = {"1234.TWO": "a", "4321.TWO": "b"}
+        bars = {k: [3, 40, 120, 4, None, None] for k in names}
+        check_gaps(feed, "tw", d, names, bars, {}, 20)
+        stats, inactive = availability(names, bars, feed.gaps[str(d)])
+        self.assertEqual(stats["acquired"], 2)
+        self.assertEqual(inactive, {"1234.TWO"})
+
     def test_no_schedule(self):
         wf = CONFIG.parents[1] / ".github/workflows/01-premarket-radar.yml"
         text = wf.read_text(encoding="utf8")
