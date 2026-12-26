@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from src.core.trading_calendar import MARKET_TIMEZONE
+from src.services.screening.radar.enrichment import enrich
 from src.services.screening.radar.events import collect
 from src.services.screening.radar.market_data import Feed, history, tw_list, us_list
 from src.services.screening.radar.report import render, summarize, telegram
@@ -35,16 +36,14 @@ def scan(market, now, feed, cache, ai=False, *, session=None):
     if isinstance(feed, Feed):
         audit.update(feed.audit)
     events, social, issues = collect(feed, market, rows, ciks, now, os.getenv("RADAR_SEC_CONTACT", ""))
+    enrich(feed, market, rows, names, dates[-1], now, limits["spread_pct"], events, social, issues)
     picks, watch = rank(rows, events, social, now)
     for row in picks + watch:
         row["name"] = names[row["symbol"]]
     if any(row["missing"] for row in audit["daily"].values()):
         issues.append("history_gaps")
-    if market == "us":
+    if market == "us" and watch and not picks:
         issues.append("no_verified_bid_ask")
-    else:
-        issues.append("social_unavailable")
-    issues.append("official_disclosures_only")
     if feed.deadline - time.time() < 45:
         issues.append("ai_time_budget")
         ai = False

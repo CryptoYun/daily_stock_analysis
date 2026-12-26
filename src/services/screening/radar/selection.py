@@ -1,7 +1,7 @@
 """Only complete matched sessions enter the common screening filters."""
 from collections import Counter
 from datetime import timedelta
-from math import isfinite
+from math import isfinite, tanh
 from statistics import fmean
 
 import pandas as pd
@@ -95,13 +95,16 @@ def preliminary(market, universe, history, dates, limits, blocked, gaps=None):
                 audit["wide"] += 1
                 continue
         ma5, ma10, ma20 = (fmean(closes[-n:]) for n in (5, 10, 20))
-        trend = 30*(price > ma20) + 25*(ma5 > ma10) + 25*(ma10 > ma20) + 20*(price > closes[-6])
+        # Smooth each previous binary comparison around 50% of its weight.
+        trend = round(sum(w * (1 + tanh((a / b - 1) / scale)) / 2 for w, a, b, scale in (
+            (30, price, ma20, .10), (25, ma5, ma10, .04),
+            (25, ma10, ma20, .06), (20, price, closes[-6], .10))), 1)
         rvol = vol / avg_vol
         if not isfinite(rvol) or (rvol >= 8 and high / price >= 1.08):
             audit["suspect"] += 1
             continue
         liquidity = min(100, 50 * avg_amount / limits["avg_amount"])
-        rows.append(dict(symbol=symbol, price=price, amount=amount, volume=vol,
+        rows.append(dict(symbol=symbol, price=price, change_pct=100 * (price / closes[-2] - 1), amount=amount, volume=vol,
                          avg_volume=avg_vol, avg_amount=avg_amount, volume_ratio_20d=rvol,
                          trend=trend, ma5=ma5, ma10=ma10, ma20=ma20,
                          spread_pct=spread, spread_basis="previous_close" if spread is not None else None,
@@ -125,11 +128,11 @@ def rank(rows, events, mentions, now):
     for row in rows:
         symbol = row["symbol"]
         evidence = events.get(symbol, [])
-        catalyst = max((100 if (now - e["time"]) <= timedelta(hours=24) else 50
-                        for e in evidence), default=0)
+        catalyst = max(((100 if now - e["time"] <= timedelta(hours=24) else 50)
+                        * (.6 if e.get("kind") == "news" else 1) for e in evidence), default=0)
         count = mentions.get(symbol)
         ratio = row["volume_ratio_20d"]
-        if ratio >= 15 and not catalyst:
+        if ratio >= 15 and not any(e.get("kind") != "news" for e in evidence):
             continue
         flags = row["risk_flags"].copy()
         if not evidence:

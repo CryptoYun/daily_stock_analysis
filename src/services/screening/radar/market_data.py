@@ -48,6 +48,9 @@ def request(url, headers=None, payload=None):
             return list(csv.DictReader(io.StringIO(raw)))
         if url.startswith(HALTS):
             return halt_rss(raw)
+        if url.startswith(("https://news.google.com/rss/", "https://www.ptt.cc/atom/")):
+            from .enrichment import parse_feed
+            return parse_feed(raw)
         return json.loads(raw)
 
 
