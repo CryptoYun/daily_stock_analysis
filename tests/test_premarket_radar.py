@@ -614,3 +614,19 @@ class RadarTests(unittest.TestCase):
         message = send.call_args.kwargs["payload"]["text"]
         self.assertIn("A &lt; B &amp; C", message)
         self.assertIn("查看來源", message)
+
+    def test_news_identity_and_real_discussion(self):
+        from src.services.screening.radar.enrichment import rss_news, discussion_sample
+        from email.utils import format_datetime
+        f = Feed(time.time()+300)
+        url = "https://news.google.com/rss/articles/test"
+        f.get = Mock(return_value=[("MP Materials reports", format_datetime(NOW), url),
+                                  ("MP other company", format_datetime(NOW), url+"2")])
+        news = {}
+        rss_news(f, "MP", "MP Materials Corp.", NOW, news, False)
+        self.assertEqual(len(news["MP"]), 1)
+        hit = dict(objectID="1", created_at_i=int(NOW.timestamp()), title="MP Materials reports")
+        f.get = Mock(return_value=dict(hits=[hit, hit, dict(hit, objectID="2", created_at_i=0)]))
+        social = {}
+        discussion_sample(f, "us", [{"symbol": "MP"}], {"MP": "MP Materials Corp."}, social, NOW)
+        self.assertEqual(social, {"MP": 1})

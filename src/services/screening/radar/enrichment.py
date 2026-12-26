@@ -93,19 +93,29 @@ def news_batch(feed, rows, headers, news, now):
             continue
 
 
+def company_term(name):
+    # Keep identifying words, drop instrument descriptions and legal suffixes.
+    name = re.split(r"\b(?:class [A-Z]|common stock|ordinary shares?|incorporated|corporation|"
+                    r"inc|plc|ltd|corp|limited|holdings)\b|,", name, maxsplit=1, flags=re.I)[0]
+    return " ".join(name.strip(" .-").split()[:3])
+
+
 def rss_news(feed, symbol, name, now, news, tw):
     code = symbol.split(".")[0] if tw else symbol
-    term = name if tw else name.split(",")[0].split(" ")[0]
+    term = name if tw else company_term(name)
     if not term:
         return
-    query = f'"{term}" ' + ("股票" if tw else f'"{code}" stock') + " when:3d"
+    distinct = len(term.split()) >= 2 and len(term) >= 8
+    query = f'"{term}" ' + ("股票" if tw else ("stock" if distinct else f'"{code}" stock')) + " when:3d"
     lang, country = ("zh-TW", "TW") if tw else ("en", "US")
     params = dict(q=query, hl=lang, gl=country, ceid=country + ":" + ("zh-Hant" if tw else "en"))
     for title, published, url in feed.get("https://news.google.com/rss/search?" + urlencode(params)):
         try:
             if not title or term.casefold() not in title.casefold():
                 continue
-            if not tw and not re.search(r"(?<!\w)" + re.escape(code) + r"(?!\w)", title):
+            if not tw and not re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", title, re.I):
+                continue
+            if not tw and not distinct and not re.search(r"(?<!\w)" + re.escape(code) + r"(?!\w)", title):
                 continue
             add_news(news, symbol, title, parsedate_to_datetime(published), url, now)
         except BAD:
@@ -130,6 +140,45 @@ def ptt_counts(feed, rows, names, now):
         except BAD:
             continue
     return counts
+
+
+def discussion_sample(feed, market, rows, names, social, now):
+    # Only matching public submissions, never page views, likes or news as posts.
+    for row in rows[:10]:
+        symbol = row["symbol"]
+        if symbol in social or feed.deadline - time.time() < 65:
+            continue
+        tw = market == "tw"
+        term = names[symbol] if tw else company_term(names[symbol])
+        if not term or (not tw and (len(term.split()) < 2 or len(term) < 8)):
+            continue
+        if tw:
+            params = dict(q=f'site:ptt.cc/bbs/Stock "{term}" when:1d',
+                          hl="zh-TW", gl="TW", ceid="TW:zh-Hant")
+            entries = feed.get("https://news.google.com/rss/search?" + urlencode(params))
+            matches = set()
+            for title, published, url in entries:
+                try:
+                    stamp = parsedate_to_datetime(published)
+                    if (now - timedelta(hours=24) <= stamp <= now and term in title
+                            and ("批踢踢" in title or "ptt.cc" in title.lower())
+                            and url.startswith("https://news.google.com/")):
+                        matches.add(clean(title))
+                except BAD:
+                    continue
+        else:
+            params = dict(query=term, tags="(story,comment)", hitsPerPage=50,
+                          numericFilters=f"created_at_i>{int(now.timestamp()) - 86400}")
+            data = feed.get("https://hn.algolia.com/api/v1/search_by_date?" + urlencode(params))
+            matches = set()
+            for hit in data["hits"]:
+                content = hit.get("comment_text") or hit.get("title") or ""
+                if (hit.get("objectID") and 0 <= now.timestamp() - hit["created_at_i"] < 86400
+                        and re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", content, re.I)):
+                    matches.add(hit["objectID"])
+        if matches:
+            social[symbol] = len(matches)
+            row["social_source"] = "PTT 索引" if tw else "Hacker News"
 
 
 def enrich(feed, market, rows, names, day, now, limit, events, social, issues):
@@ -162,11 +211,18 @@ def enrich(feed, market, rows, names, day, now, limit, events, social, issues):
             issues.append("news_partial")
             if str(exc).endswith(("_403", "_429")):
                 break
+    try:
+        discussion_sample(feed, market, rows, names, social, now)
+    except BAD:
+        issues.append("social_partial")
+    if social and "social_unavailable" in issues:
+        issues.remove("social_unavailable")
+        issues.append("social_partial")
     for row in rows:
         symbol = row["symbol"]
         articles = sorted(news.get(symbol, []), key=lambda e: e["time"], reverse=True)
         row["news_count"] = len(articles) or None
-        row["social_source"] = "PTT 股板標題" if tw else "ApeWisdom"
+        row.setdefault("social_source", "PTT 股板標題" if tw else "ApeWisdom")
         if articles:
             items = events.setdefault(symbol, [])
             items[:] = items[:2] + articles[:2]
