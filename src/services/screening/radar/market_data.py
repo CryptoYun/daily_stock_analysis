@@ -81,7 +81,8 @@ class Feed:
             if not key:
                 raise Unavailable("missing_massive_key")
             headers = {"Authorization": "Bearer " + key}
-        if host in {"push2his.eastmoney.com", "query1.finance.yahoo.com", "www.nasdaqtrader.com"}:
+        if host in {"push2his.eastmoney.com", "query1.finance.yahoo.com", "www.nasdaqtrader.com",
+                    "apewisdom.io", "www.ptt.cc", "hn.algolia.com"}:
             headers = {"User-Agent": "PremarketRadar/1.0"}
         retries = 2 if host in {"www.tpex.org.tw", "www.twse.com.tw"} and "/openapi/" not in url else 0
         return self._fetch(url, headers, host, retries)

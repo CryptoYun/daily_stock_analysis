@@ -95,6 +95,7 @@ def summarize(rows, enabled, send=request, *, deadline=None):
 
 
 LABELS = {
+    "social_partial": "部分社群來源受限",
     "news_partial": "新聞來源受限或未匹配", "quotes_denied": "歷史報價權限或額度受限",
     "history_gaps": "部分行情缺漏，相關股票已排除",
     "no_verified_catalyst": "未核實催化事件", "extreme_volume": "成交量極端放大",
