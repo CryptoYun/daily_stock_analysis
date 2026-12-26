@@ -6,7 +6,7 @@ from datetime import datetime
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
 
-from .selection import Unavailable
+from .selection import Unavailable, valid
 
 TW_CSV = "https://www.twse.com.tw/exchangeReport/STOCK_DAY_ALL?response=open_data"
 LISTED = "https://openapi.twse.com.tw/v1/exchangeReport/"
@@ -21,11 +21,6 @@ def roc_date(x):
     if not re.fullmatch(r"\d{7}", value):
         raise ValueError
     return datetime.strptime(str(int(value) + 19110000), "%Y%m%d").date()
-
-
-def valid(bar):
-    return bool(bar and len(bar) == 6 and all(isinstance(v, (int, float)) and math.isfinite(v)
-                and v > 0 for v in bar[:4]) and bar[3] >= bar[0])
 
 
 def halt_rss(raw):
@@ -45,10 +40,23 @@ def halt_records(feed, market, day):
             if r["HaltDate"] == day.strftime("%m/%d/%Y") and r.get("HaltTime"):
                 halted.add(r["IssueSymbol"])
     else:
-        for r in feed.get(LISTED + "TWTAWU"):
-            if roc_date(r["TradingHaltDate"]) == day:
+        if not hasattr(feed, "tw_halts") or not isinstance(feed.tw_halts, tuple):
+            feed.tw_halts = (feed.get(LISTED + "TWTAWU"), feed.get(OTC + "tpex_cmode"))
+        if isinstance(getattr(feed, "audit", None), dict) and not hasattr(feed, "otc_history"):
+            try:
+                feed.otc_history = feed.get(OTC + "tpex_spendi_history")
+            except BAD:
+                feed.otc_history = []
+                feed.audit["otc_history_unavailable"] = True
+        for r in getattr(feed, "otc_history", ()):
+            if r.get("DateOfSuspendedTrading") and roc_date(r["DateOfSuspendedTrading"]) == day:
+                halted.add(r["SecuritiesCompanyCode"] + ".TWO")
+        for r in feed.tw_halts[0]:
+            start = roc_date(r["TradingHaltDate"])
+            end = r.get("TradingResumptionDate")
+            if start == day or (end and start < day < roc_date(end)):
                 halted.add(r["Code"] + ".TW")
-        for r in feed.get(OTC + "tpex_cmode"):
+        for r in feed.tw_halts[1]:
             if roc_date(r["Date"]) == day and r.get("SuspensionOfTrading") in ("Ｙ", "Y"):
                 halted.add(r["SecuritiesCompanyCode"] + ".TWO")
     return halted
@@ -118,21 +126,22 @@ def us_quote(feed, symbol, day):
 
 def check_gaps(feed, market, day, names, bars, latest, remaining):
     missing = {k for k in names if not valid(bars.get(k))}
-    if not missing:
-        return
     audit = feed.audit
     failures = set()
     try:
-        halts = halt_records(feed, market, day) & missing
+        halts = halt_records(feed, market, day) & names.keys()
     except BAD:
         halts = set()
         failures.add("halt_feed")
+    if market == "tw" and audit.get("otc_history_unavailable"):
+        failures.add("otc_history")
     zeros = feed.zero.get(day, set()) & missing
     partial = feed.unpriced.get(day, set()) & missing
     conflicts = feed.conflicts.get(day, set()) & missing
+    zeros = zeros - conflicts - halts if market == "tw" else set()
     targets = missing - halts - zeros - conflicts
     filled = set()
-    if market == "tw":
+    if market == "tw" and day == getattr(feed, "latest_day", day):
         for suffix in (".TW", ".TWO"):
             group = {k for k in targets if k.endswith(suffix)}
             if not group:
@@ -151,11 +160,11 @@ def check_gaps(feed, market, day, names, bars, latest, remaining):
                 elif valid(b) and (k not in bars or feed.partial_values.get((day, k)) == b[1:3]):
                     bars[k] = b
                     filled.add(k)
-    elif len(names.keys() & bars.keys()) < .98 * len(names) or len(missing) > .02 * len(names):
+    elif market == "us" and len(targets | conflicts) > .02 * len(names):
         attempts = 0
         for k in sorted(targets - bars.keys(), key=lambda s: (-(latest.get(s) or [0, 0])[1], s)):
             if (time.time() + remaining*12.5 + 80 >= feed.deadline or feed.backup_count >= 40
-                    or attempts >= 5 or len(missing) - len(filled) <= .02 * len(names)):
+                    or attempts >= 5 or len(missing - halts - filled) <= .02 * len(names)):
                 break
             feed.backup_count += 1
             try:
@@ -171,15 +180,13 @@ def check_gaps(feed, market, day, names, bars, latest, remaining):
                 failures.add("us_unverified")
                 attempts += 1
                 continue
-            if b[1] == 0:
-                zeros.add(k)
-            elif valid(b):
+            if valid(b):
                 bars[k] = b
                 filled.add(k)
     unresolved = missing - filled - halts
     stats = dict(day=str(day), recovered=len(filled), halt_record=len(halts),
                  no_trade=len(zeros & unresolved), missing_price=len(partial & unresolved - zeros),
-                 missing=len(unresolved - zeros - partial), unavailable=sorted(failures))
+                 other_missing=len(unresolved - zeros - partial), unavailable=sorted(failures))
     audit.setdefault("gap_checks", []).append(stats)
     feed.gaps[str(day)] = dict(recovered=sorted(filled), halt_record=sorted(halts),
                                no_trade=sorted(zeros & unresolved), missing_price=sorted(partial & unresolved - zeros),
